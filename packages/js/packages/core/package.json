@@ -21,7 +21,9 @@
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
+    "@graphql-tools/graphql-tag-pluck": "^8.3.41",
     "chokidar": "^4.0.1",
+    "fast-glob": "^3.3.3",
     "graphql": "^16.9.0",
     "jiti": "^2.4.1"
   },

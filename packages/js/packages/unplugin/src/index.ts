@@ -103,11 +103,17 @@ function normalizeValidationResult(value: unknown): SdlBridgeValidationResult {
     return { ok: errors.length === 0, errors };
   }
   if (isRecord(value)) {
+    const diagnosticErrors = Array.isArray(value.diagnostics)
+      ? value.diagnostics.filter(
+          (diagnostic) =>
+            !isRecord(diagnostic) || diagnostic.severity !== "warning",
+        )
+      : undefined;
     const rawErrors = Array.isArray(value.errors)
       ? value.errors
       : Array.isArray(value.issues)
         ? value.issues
-        : [];
+        : (diagnosticErrors ?? []);
     const errors = rawErrors.map(normalizeIssue);
     const ok =
       typeof value.ok === "boolean"
@@ -123,7 +129,7 @@ function normalizeValidationResult(value: unknown): SdlBridgeValidationResult {
   );
 }
 
-/** Lazily call the core offline validator once it lands (Task 4). */
+/** Lazily call the core offline validator so non-validating builds pay nothing. */
 async function defaultValidate(loaded: LoadedConfig): Promise<SdlBridgeValidationResult> {
   const core = (await import("@sdl-bridge/core")) as unknown as {
     validate?: (

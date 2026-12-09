@@ -6,14 +6,19 @@ import {
   BridgeCoordinator,
   ConfigError,
   LOG_LEVELS,
+  check,
   createLogger,
+  failureReport,
   loadConfig,
+  validate,
   type LoadedConfig,
   type LogLevel,
   type LogSink,
   type Logger,
   type SourceSyncResult,
+  type StalePolicy,
 } from "@sdl-bridge/core";
+import { formatReport, OUTPUT_FORMATS, type OutputFormat } from "./formatters.js";
 
 const VERSION = "0.1.0";
 
@@ -43,6 +48,16 @@ function logLevelOption(): Option {
   return new Option("--log-level <level>", "log verbosity")
     .choices([...LOG_LEVELS])
     .default("info");
+}
+
+function formatOption(): Option {
+  return new Option("--format <format>", "output format")
+    .choices([...OUTPUT_FORMATS])
+    .default("text");
+}
+
+function resolveFormat(value: string | undefined): OutputFormat {
+  return value === "json" || value === "github" ? value : "text";
 }
 
 function createCliLogger(io: CliIO, level: string | undefined): Logger {
@@ -159,6 +174,102 @@ export async function runSyncCommand(
   }
 }
 
+export interface ValidateCommandOptions extends CommonOptions {
+  format?: string;
+}
+
+export interface CheckCommandOptions extends ValidateCommandOptions {
+  ci?: boolean;
+  stalePolicy?: string;
+  tamperCheck?: boolean;
+}
+
+function writeFormattedReport(
+  report: Parameters<typeof formatReport>[0],
+  format: OutputFormat,
+  io: CliIO,
+): void {
+  const stdout = io.stdout ?? ((text: string) => process.stdout.write(text));
+  stdout(formatReport(report, format));
+}
+
+export async function runValidateCommand(
+  options: ValidateCommandOptions,
+  io: CliIO = {},
+): Promise<number> {
+  const format = resolveFormat(options.format);
+  let loaded: LoadedConfig;
+  try {
+    loaded = await loadConfig({
+      ...(options.config === undefined ? {} : { configPath: options.config }),
+    });
+  } catch (error) {
+    const report = failureReport(errorMessage(error));
+    writeFormattedReport(report, format, io);
+    return report.exitCode;
+  }
+
+  try {
+    const report = await validate(loaded.config, {
+      configPath: loaded.configPath,
+      configDir: loaded.configDir,
+      ...(options.source === undefined || options.source.length === 0
+        ? {}
+        : { sourceNames: options.source }),
+    });
+    writeFormattedReport(report, format, io);
+    return report.exitCode;
+  } catch (error) {
+    const report = failureReport(errorMessage(error), { code: "RUNTIME_ERROR" });
+    writeFormattedReport(report, format, io);
+    return report.exitCode;
+  }
+}
+
+export async function runCheckCommand(
+  options: CheckCommandOptions,
+  io: CliIO = {},
+): Promise<number> {
+  const format = resolveFormat(options.format);
+  let loaded: LoadedConfig;
+  try {
+    loaded = await loadConfig({
+      ...(options.config === undefined ? {} : { configPath: options.config }),
+    });
+  } catch (error) {
+    const report = failureReport(errorMessage(error));
+    writeFormattedReport(report, format, io);
+    return report.exitCode;
+  }
+
+  try {
+    const logger = createCliLogger(
+      io,
+      format === "text" ? options.logLevel : "silent",
+    );
+    const report = await check({
+      config: loaded.config,
+      configPath: loaded.configPath,
+      configDir: loaded.configDir,
+      ci: options.ci ?? false,
+      ...(options.stalePolicy === undefined
+        ? {}
+        : { stalePolicy: options.stalePolicy as StalePolicy }),
+      ...(options.tamperCheck === false ? { tamperCheck: false } : {}),
+      ...(options.source === undefined || options.source.length === 0
+        ? {}
+        : { sourceNames: options.source }),
+      logger,
+    });
+    writeFormattedReport(report, format, io);
+    return report.exitCode;
+  } catch (error) {
+    const report = failureReport(errorMessage(error), { code: "RUNTIME_ERROR" });
+    writeFormattedReport(report, format, io);
+    return report.exitCode;
+  }
+}
+
 /** Parse argv and run the requested command. Returns the process exit code. */
 export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
   const stdout = io.stdout ?? ((text: string) => process.stdout.write(text));
@@ -194,6 +305,38 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
     .addOption(logLevelOption())
     .action(async (options: SyncCommandOptions) => {
       exitCode = await runSyncCommand(options, io);
+    });
+
+  program
+    .command("validate")
+    .description("Validate frontend GraphQL operations against local SDL offline")
+    .option("--config <path>", "path to sdl-bridge.config.{ts,mts,mjs,js,json}")
+    .option("--source <name>", "only validate a named source (repeatable)", collect, [])
+    .addOption(formatOption())
+    .addOption(logLevelOption())
+    .action(async (options: ValidateCommandOptions) => {
+      exitCode = await runValidateCommand(options, io);
+    });
+
+  program
+    .command("check")
+    .description("Run offline validation, tamper checks, and the stale-schema policy")
+    .option("--config <path>", "path to sdl-bridge.config.{ts,mts,mjs,js,json}")
+    .option("--source <name>", "only check a named source (repeatable)", collect, [])
+    .option("--ci", "use ciSource when configured")
+    .addOption(
+      new Option("--stale-policy <mode>", "staleness policy").choices([
+        "off",
+        "warn",
+        "if-reachable",
+        "strict",
+      ]),
+    )
+    .option("--no-tamper-check", "skip verification of tracked artifacts")
+    .addOption(formatOption())
+    .addOption(logLevelOption())
+    .action(async (options: CheckCommandOptions) => {
+      exitCode = await runCheckCommand(options, io);
     });
 
   try {

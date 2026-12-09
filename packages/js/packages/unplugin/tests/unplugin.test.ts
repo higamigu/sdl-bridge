@@ -231,6 +231,104 @@ describe("@sdl-bridge/unplugin", () => {
     expect(loaded?.configPath).toBe(configPath);
   });
 
+  it("runs the real @sdl-bridge/core validator during build when enabled", async () => {
+    await fs.mkdir(path.join(directory, "generated"), { recursive: true });
+    await fs.writeFile(path.join(directory, "generated/schema.graphql"), SCHEMA);
+    await fs.mkdir(path.join(directory, "src"), { recursive: true });
+    await fs.writeFile(
+      path.join(directory, "src/query.ts"),
+      "const q = gql`query Q { hello }`;\n",
+    );
+    await fs.writeFile(
+      configPath,
+      `${JSON.stringify(
+        {
+          sources: {
+            core: {
+              source: { type: "file", path: "schema.graphql" },
+              documents: ["src/**/*.ts"],
+              outputs: { sdl: { path: "generated/schema.graphql" } },
+            },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const entry = path.join(directory, "entry.js");
+    await fs.writeFile(entry, "export const value = 1;\n");
+
+    await expect(
+      build({
+        configFile: false,
+        root: directory,
+        logLevel: "silent",
+        plugins: [
+          sdlBridgeVite({
+            configPath,
+            validateOnBuild: true,
+            watchInDev: false,
+            logLevel: "silent",
+          }),
+        ],
+        build: {
+          write: false,
+          lib: { entry, formats: ["es"], fileName: "bundle" },
+        },
+      }),
+    ).resolves.toBeDefined();
+  });
+
+  it("fails a real-validator build with the exact document coordinates", async () => {
+    await fs.mkdir(path.join(directory, "generated"), { recursive: true });
+    await fs.writeFile(path.join(directory, "generated/schema.graphql"), SCHEMA);
+    await fs.mkdir(path.join(directory, "src"), { recursive: true });
+    await fs.writeFile(
+      path.join(directory, "src/query.ts"),
+      "const q = gql`query Q { nope }`;\n",
+    );
+    await fs.writeFile(
+      configPath,
+      `${JSON.stringify(
+        {
+          sources: {
+            core: {
+              source: { type: "file", path: "schema.graphql" },
+              documents: ["src/**/*.ts"],
+              outputs: { sdl: { path: "generated/schema.graphql" } },
+            },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const entry = path.join(directory, "entry.js");
+    await fs.writeFile(entry, "export const value = 1;\n");
+
+    const promise = build({
+      configFile: false,
+      root: directory,
+      logLevel: "silent",
+      plugins: [
+        sdlBridgeVite({
+          configPath,
+          validateOnBuild: true,
+          watchInDev: false,
+          logLevel: "silent",
+        }),
+      ],
+      build: {
+        write: false,
+        lib: { entry, formats: ["es"], fileName: "bundle" },
+      },
+    });
+
+    await expect(promise).rejects.toThrow(
+      /src\/query\.ts:1:25: Cannot query field "nope" on type "Query"\./,
+    );
+  });
+
   it("fails the build with file:line:column when validation reports errors", async () => {
     const validate = vi.fn<SdlBridgeValidateHook>(async () => ({
       ok: false,
