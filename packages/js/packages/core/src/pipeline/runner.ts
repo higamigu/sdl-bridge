@@ -11,6 +11,8 @@ import {
 } from "../lockfile.js";
 import type { Logger } from "../logger.js";
 import type { SchemaPayload } from "../connectors/http.js";
+import { runCodegen, type CodegenDependencies } from "./codegen.js";
+import { runCustomHook, type CustomDependencies } from "./custom.js";
 
 export const CACHE_DIRECTORY = "node_modules/.cache/sdl-bridge";
 
@@ -31,6 +33,8 @@ export interface SourceRunnerDependencies {
   ) => Promise<void>;
   readFile?: (filePath: string) => Promise<Buffer | null>;
   now?: () => Date;
+  codegen?: CodegenDependencies;
+  custom?: CustomDependencies;
 }
 
 export interface SourceRunnerOptions {
@@ -72,6 +76,8 @@ export class SourceRunner {
   private readonly writeFile: NonNullable<SourceRunnerDependencies["atomicWrite"]>;
   private readonly readFile: NonNullable<SourceRunnerDependencies["readFile"]>;
   private readonly now: NonNullable<SourceRunnerDependencies["now"]>;
+  private readonly codegenDependencies: CodegenDependencies | undefined;
+  private readonly customDependencies: CustomDependencies | undefined;
   private readonly tracksSdlOutput: boolean;
 
   private readonly queue: QueueJob[] = [];
@@ -87,6 +93,8 @@ export class SourceRunner {
     this.writeFile = options.dependencies?.atomicWrite ?? atomicWriteFile;
     this.readFile = options.dependencies?.readFile ?? readFileIfExists;
     this.now = options.dependencies?.now ?? (() => new Date());
+    this.codegenDependencies = options.dependencies?.codegen;
+    this.customDependencies = options.dependencies?.custom;
     this.tracksSdlOutput = options.sourceConfig.outputs.sdl !== undefined;
 
     const cacheDirectory =
@@ -202,11 +210,8 @@ export class SourceRunner {
       this.sourceConfig.outputs.codegen !== undefined ||
       this.sourceConfig.outputs.custom !== undefined
     ) {
-      // Phase 3 wires codegen/custom generation into this point. The SDL
-      // staging file (or cache fallback) is still written first so later
-      // stages always operate on canonical, atomic bytes.
       this.logger?.debug(
-        `[${this.sourceName}] codegen/custom outputs are not executed in this phase`,
+        `[${this.sourceName}] starting artifact pipeline (sdl -> codegen -> custom -> lockfile)`,
       );
     }
 
@@ -222,6 +227,49 @@ export class SourceRunner {
     const artifacts: Record<string, string> = {};
     if (this.tracksSdlOutput) {
       artifacts[this.sdlPath] = hash;
+    }
+
+    // Exact artifact order: SDL staging, then codegen, then custom, then lockfile.
+    const codegenConfig = this.sourceConfig.outputs.codegen;
+    if (codegenConfig !== undefined) {
+      const codegenArtifacts = await runCodegen({
+        sourceName: this.sourceName,
+        configDir: this.configDir,
+        config: codegenConfig,
+        schemaPath: this.sdlPath,
+        documents: this.sourceConfig.documents,
+        ...(this.logger === undefined ? {} : { logger: this.logger }),
+        ...(this.codegenDependencies === undefined
+          ? {}
+          : { dependencies: this.codegenDependencies }),
+      });
+      for (const artifact of codegenArtifacts) {
+        artifacts[artifact.path] = artifact.hash;
+      }
+      this.logger?.info(
+        `[${this.sourceName}] generated ${codegenArtifacts.length} codegen file${codegenArtifacts.length === 1 ? "" : "s"}`,
+      );
+    }
+
+    const customConfig = this.sourceConfig.outputs.custom;
+    if (customConfig !== undefined) {
+      const customArtifacts = await runCustomHook({
+        sourceName: this.sourceName,
+        configDir: this.configDir,
+        config: customConfig,
+        sdlPath: this.sdlPath,
+        hash,
+        ...(this.logger === undefined ? {} : { logger: this.logger }),
+        ...(this.customDependencies === undefined
+          ? {}
+          : { dependencies: this.customDependencies }),
+      });
+      for (const artifact of customArtifacts) {
+        artifacts[artifact.path] = artifact.hash;
+      }
+      this.logger?.info(
+        `[${this.sourceName}] custom hook tracked ${customArtifacts.length} output${customArtifacts.length === 1 ? "" : "s"}`,
+      );
     }
 
     const lockfile = await this.lockfile.updateSource(this.sourceName, {

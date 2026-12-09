@@ -4,7 +4,12 @@
     "noEmit": true,
     "baseUrl": ".",
     "paths": {
-      "@sdl-bridge/core": ["./packages/core/src/index.ts"]
+      "@sdl-bridge/core": ["./packages/core/src/index.ts"],
+      "@sdl-bridge/unplugin": ["./packages/unplugin/src/index.ts"],
+      "@sdl-bridge/unplugin/vite": ["./packages/unplugin/src/vite.ts"],
+      "@sdl-bridge/unplugin/webpack": ["./packages/unplugin/src/webpack.ts"],
+      "@sdl-bridge/unplugin/rspack": ["./packages/unplugin/src/rspack.ts"],
+      "@sdl-bridge/unplugin/rollup": ["./packages/unplugin/src/rollup.ts"]
     }
   },
   "include": [

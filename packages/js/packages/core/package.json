@@ -24,5 +24,18 @@
     "chokidar": "^4.0.1",
     "graphql": "^16.9.0",
     "jiti": "^2.4.1"
+  },
+  "peerDependencies": {
+    "@graphql-codegen/cli": ">=5"
+  },
+  "peerDependenciesMeta": {
+    "@graphql-codegen/cli": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@graphql-codegen/cli": "^8.0.0",
+    "@graphql-codegen/typescript": "^7.0.1",
+    "@graphql-codegen/typescript-operations": "^7.0.4"
   }
 }

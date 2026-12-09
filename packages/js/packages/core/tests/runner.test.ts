@@ -17,7 +17,6 @@ import {
   sleep,
   waitFor,
 } from "../../../test-utils/helpers.js";
-
 function payloadFor(text: string): SchemaPayload {
   const bytes = new Uint8Array(Buffer.from(text, "utf8"));
   return { bytes, hash: hashBytes(bytes) };
@@ -158,13 +157,24 @@ describe("SourceRunner", () => {
   it("still stages cache-fallback SDL when other output types are configured", async () => {
     const { runner } = makeRunner(directory, {
       outputs: { codegen: { generates: { "generated/types.ts": {} } } },
+      dependencies: {
+        codegen: {
+          importCodegen: async () => ({
+            generate: async () => [
+              { filename: "generated/types.ts", content: "export type Staged = true;\n" },
+            ],
+          }),
+        },
+      },
     });
     const result = await runner.sync(payloadFor("type Query { staged: Boolean }\n"));
     expect(result.status).toBe("written");
     expect(runner.sdlPathRelative).toBe(
       "node_modules/.cache/sdl-bridge/core.schema.graphql",
     );
-    expect(result.artifacts).toEqual({});
+    expect(result.artifacts).toEqual({
+      "generated/types.ts": hashBytes("export type Staged = true;\n"),
+    });
   });
 
   it("serializes per-source jobs and coalesces intermediate updates", async () => {
@@ -232,5 +242,196 @@ describe("SourceRunner", () => {
     await pending;
     await idle;
     expect(idleResolved).toBe(true);
+  });
+
+  it("never imports @graphql-codegen/cli for outputs.sdl-only projects", async () => {
+    let imported = false;
+    const { runner } = makeRunner(directory, {
+      dependencies: {
+        codegen: {
+          importCodegen: async () => {
+            imported = true;
+            throw new Error("codegen must stay lazy");
+          },
+        },
+      },
+    });
+
+    const result = await runner.sync(payloadFor("type Query { only: String }\n"));
+    expect(result.status).toBe("written");
+    expect(imported).toBe(false);
+  });
+
+  it("runs SDL, codegen and custom stages in order and tracks every artifact", async () => {
+    const events: string[] = [];
+    const schema = "type Query { ordered: String }\n";
+    const generated = "export type Ordered = true;\n";
+    const customBytes = Buffer.from("custom artifact\n");
+    const { runner } = makeRunner(directory, {
+      outputs: {
+        sdl: { path: "generated/schema.graphql" },
+        codegen: {
+          generates: { "generated/types.ts": { plugins: ["typescript"] } },
+        },
+        custom: { command: "ignored", outputs: ["generated/custom.txt"] },
+      },
+      dependencies: {
+        atomicWrite: async (filePath, data) => {
+          events.push(`write:${path.relative(directory, filePath)}`);
+          await atomicWriteFile(filePath, data);
+        },
+        codegen: {
+          importCodegen: async () => ({
+            generate: async (config, saveToFile) => {
+              events.push("codegen");
+              expect(saveToFile).toBe(false);
+              expect(config.schema).toBe(
+                path.join(directory, "generated/schema.graphql"),
+              );
+              return [{ filename: "generated/types.ts", content: generated }];
+            },
+          }),
+        },
+        custom: {
+          run: async (options) => {
+            events.push("custom");
+            expect(options.env?.SDL_BRIDGE_SOURCE).toBe("core");
+            expect(options.env?.SDL_BRIDGE_SDL_PATH).toBe(
+              path.join(directory, "generated/schema.graphql"),
+            );
+            expect(options.env?.SDL_BRIDGE_HASH).toBe(hashBytes(schema));
+            return {
+              bytes: new Uint8Array(),
+              hash: hashBytes(""),
+              stdout: Buffer.alloc(0),
+              stderr: "",
+              exitCode: 0,
+            };
+          },
+          readFile: async (filePath) =>
+            path.resolve(filePath) ===
+            path.join(directory, "generated/custom.txt")
+              ? customBytes
+              : null,
+        },
+      },
+    });
+
+    const result = await runner.sync(payloadFor(schema));
+    expect(result.status).toBe("written");
+    expect(events).toEqual([
+      "write:generated/schema.graphql",
+      "codegen",
+      "custom",
+    ]);
+    expect(result.artifacts).toEqual({
+      "generated/schema.graphql": hashBytes(schema),
+      "generated/types.ts": hashBytes(generated),
+      "generated/custom.txt": hashBytes(customBytes),
+    });
+    expect(await fs.readFile(path.join(directory, "generated/types.ts"), "utf8")).toBe(
+      generated,
+    );
+  });
+
+  it("repairs a tampered codegen artifact on an unchanged schema", async () => {
+    const generated = "export type Stable = true;\n";
+    const { runner } = makeRunner(directory, {
+      outputs: {
+        sdl: { path: "generated/schema.graphql" },
+        codegen: { generates: { "generated/types.ts": {} } },
+      },
+      dependencies: {
+        codegen: {
+          importCodegen: async () => ({
+            generate: async () => [
+              { filename: "generated/types.ts", content: generated },
+            ],
+          }),
+        },
+      },
+    });
+
+    const payload = payloadFor("type Query { stable: Boolean }\n");
+    await runner.sync(payload);
+    const generatedPath = path.join(directory, "generated/types.ts");
+    await fs.writeFile(generatedPath, "manually edited\n");
+
+    const repaired = await runner.sync(payload);
+    expect(repaired.status).toBe("written");
+    expect(await fs.readFile(generatedPath, "utf8")).toBe(generated);
+  });
+
+  it("short-circuits codegen and custom stages when artifacts are intact", async () => {
+    let codegenCalls = 0;
+    const commandScript = path.join(directory, "custom-hook.cjs");
+    await fs.writeFile(
+      commandScript,
+      `const fs = require("node:fs");
+fs.appendFileSync("custom-runs.log", "run\\n");
+fs.mkdirSync("generated", { recursive: true });
+fs.writeFileSync("generated/custom.txt", "custom\\n");
+`,
+    );
+    const { runner } = makeRunner(directory, {
+      outputs: {
+        sdl: { path: "generated/schema.graphql" },
+        codegen: { generates: { "generated/types.ts": {} } },
+        custom: {
+          command: `"${process.execPath}" "${commandScript}"`,
+          outputs: ["generated/custom.txt"],
+        },
+      },
+      dependencies: {
+        codegen: {
+          importCodegen: async () => ({
+            generate: async () => {
+              codegenCalls += 1;
+              return [
+                { filename: "generated/types.ts", content: "export type Cached = true;\n" },
+              ];
+            },
+          }),
+        },
+      },
+    });
+
+    const payload = payloadFor("type Query { cachedPipeline: Boolean }\n");
+    const first = await runner.sync(payload);
+    expect(first.status).toBe("written");
+    await sleep(20);
+
+    const second = await runner.sync(payload);
+    expect(second.status).toBe("unchanged");
+    expect(second.artifacts).toEqual(first.artifacts);
+    expect(codegenCalls).toBe(1);
+    expect(
+      (await fs.readFile(path.join(directory, "custom-runs.log"), "utf8"))
+        .trim()
+        .split("\n"),
+    ).toHaveLength(1);
+  });
+
+  it("surfaces a clear install hint when codegen is configured without the peer dependency", async () => {
+    const { runner } = makeRunner(directory, {
+      outputs: {
+        sdl: { path: "generated/schema.graphql" },
+        codegen: { generates: { "generated/types.ts": {} } },
+      },
+      dependencies: {
+        codegen: {
+          importCodegen: async () => {
+            throw Object.assign(
+              new Error("Cannot find package '@graphql-codegen/cli'"),
+              { code: "ERR_MODULE_NOT_FOUND" },
+            );
+          },
+        },
+      },
+    });
+
+    await expect(
+      runner.sync(payloadFor("type Query { noPeer: Boolean }\n")),
+    ).rejects.toThrow(/npm i -D @graphql-codegen\/cli/);
   });
 });

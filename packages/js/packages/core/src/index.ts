@@ -8,4 +8,6 @@ export * from "./errors.js";
 export * from "./hash.js";
 export * from "./lockfile.js";
 export * from "./logger.js";
+export * from "./pipeline/codegen.js";
+export * from "./pipeline/custom.js";
 export * from "./pipeline/runner.js";
