@@ -2,6 +2,7 @@
   "name": "@sdl-bridge/core",
   "version": "0.1.0",
   "description": "Core engine for sdl-bridge: config loading, connectors, lockfile and artifact pipeline",
+  "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
