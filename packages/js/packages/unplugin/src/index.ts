@@ -230,10 +230,10 @@ class DevWatcher {
       return this.stopPromise;
     }
     this.stopPromise = (async () => {
-      this.unregisterSignalHandlers();
       if (this.startPromise !== undefined) {
         await this.startPromise.catch(() => undefined);
       }
+      this.unregisterSignalHandlers();
       const coordinator = this.coordinator;
       this.coordinator = undefined;
       this.startPromise = undefined;
@@ -312,6 +312,7 @@ export const sdlBridge = createUnplugin<
   const logger = createLogger(options.logLevel);
   const devWatcher = new DevWatcher(options, logger);
   let viteCommand: "build" | "serve" | undefined;
+  let bundlerWatching = false;
 
   const stopInBackground = (): void => {
     void devWatcher.stop().catch((error: unknown) => {
@@ -351,23 +352,20 @@ export const sdlBridge = createUnplugin<
     },
 
     async buildStart() {
-      // Vite dev server: configureServer owns watcher lifecycle and build
-      // validation never runs against a dev server.
-      if (viteCommand === "serve") {
-        return;
-      }
+      const rollupWatchMode =
+        (this as unknown as { meta?: { watchMode?: boolean } }).meta
+          ?.watchMode === true;
+      const isWatchMode =
+        viteCommand === "serve" || bundlerWatching || rollupWatchMode;
 
-      if (options.validateOnBuild) {
+      // Dev / watch sessions: configureServer or watch hooks own watcher
+      // lifecycle and build validation never runs during dev watch rebuilds.
+      if (!isWatchMode && options.validateOnBuild) {
         await runValidation();
       }
 
-      if (options.watchInDev && meta.framework !== "vite") {
-        const watchMode =
-          (this as unknown as { meta?: { watchMode?: boolean } }).meta
-            ?.watchMode === true;
-        if (watchMode) {
-          await devWatcher.start();
-        }
+      if (options.watchInDev && meta.framework !== "vite" && rollupWatchMode) {
+        await devWatcher.start();
       }
     },
 
@@ -383,6 +381,7 @@ export const sdlBridge = createUnplugin<
       }
       const name = SDL_BRIDGE_PLUGIN_NAME;
       compiler.hooks.watchRun.tapPromise(name, async () => {
+        bundlerWatching = true;
         await devWatcher.start();
       });
       compiler.hooks.shutdown.tapPromise(name, async () => {
@@ -399,6 +398,7 @@ export const sdlBridge = createUnplugin<
       }
       const name = SDL_BRIDGE_PLUGIN_NAME;
       compiler.hooks.watchRun.tapPromise(name, async () => {
+        bundlerWatching = true;
         await devWatcher.start();
       });
       compiler.hooks.shutdown.tapPromise(name, async () => {
