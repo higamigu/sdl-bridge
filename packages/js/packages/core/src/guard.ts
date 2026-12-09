@@ -233,12 +233,15 @@ async function probeEndpoint(
   expectedHash: string | null,
   options: {
     fetchImpl: FetchLike;
-    timeoutMs: number;
+    timeoutMs: number | undefined;
   },
 ): Promise<EndpointProbe> {
   switch (endpoint.type) {
     case "http":
-      return probeHttpEndpoint(endpoint, expectedHash, options);
+      return probeHttpEndpoint(endpoint, expectedHash, {
+        fetchImpl: options.fetchImpl,
+        timeoutMs: options.timeoutMs ?? endpoint.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
+      });
     case "file": {
       try {
         const payload = await readSdlFile(
@@ -254,7 +257,7 @@ async function probeEndpoint(
         const result = await runCommand({
           cmd: endpoint.cmd,
           cwd: resolveAgainstConfigDir(configDir, endpoint.cwd ?? "."),
-          timeoutMs: options.timeoutMs,
+          timeoutMs: options.timeoutMs ?? 30_000,
         });
         return { reachable: true, hash: result.hash };
       } catch (error) {
@@ -448,7 +451,7 @@ export async function check(
 
   const tamperEnabled = options.tamperCheck ?? options.config.tamperCheck ?? true;
   const fetchImpl = options.fetchImpl ?? fetch;
-  const timeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const timeoutMs = options.probeTimeoutMs;
   const selected = Object.keys(validation.sources);
 
   for (const sourceName of selected) {

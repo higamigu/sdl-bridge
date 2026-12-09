@@ -241,13 +241,21 @@ function buildTemplate(
     if (fragmentName !== null) {
       // Keep the replacement the same length (and line count) so later tokens
       // keep their original coordinates. The fragment itself is plucked
-      // separately.
+      // separately. Only emit `fragmentName` when completing a `...${...}`
+      // fragment spread; trailing `${gql\`fragment ...\`}` compositions are
+      // blanked so they don't inject a bare top-level identifier.
       const blanked = blankPreservingNewlines(originalSpan);
-      const nameStart = Math.max(0, blanked.length - fragmentName.length);
-      const replacement =
-        blanked.slice(0, nameStart) +
-        fragmentName +
-        blanked.slice(nameStart + fragmentName.length);
+      const precedesSpread = body.slice(0, relativeStart).trimEnd().endsWith("...");
+      let replacement = blanked;
+      if (precedesSpread) {
+        const firstNewline = blanked.search(/[\r\n]/);
+        const firstLineLen = firstNewline === -1 ? blanked.length : firstNewline;
+        if (firstLineLen >= fragmentName.length + 1) {
+          replacement = " " + fragmentName + blanked.slice(fragmentName.length + 1);
+        } else if (firstLineLen >= fragmentName.length) {
+          replacement = fragmentName + blanked.slice(fragmentName.length);
+        }
+      }
       body =
         body.slice(0, relativeStart) +
         replacement +

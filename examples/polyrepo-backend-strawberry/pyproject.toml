@@ -8,8 +8,12 @@ version = "0.1.0"
 description = "Example polyrepo backend that serves a Strawberry schema through sdl-bridge"
 requires-python = ">=3.10"
 dependencies = [
-  "sdl-bridge[strawberry]>=0.1.0",
   "strawberry-graphql>=0.200.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "sdl-bridge[strawberry]>=0.1.0",
 ]
 
 [tool.hatch.build.targets.wheel]

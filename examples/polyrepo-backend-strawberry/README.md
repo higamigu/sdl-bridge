@@ -8,7 +8,7 @@ by the `sdl-bridge` dev server. The backend never imports any frontend package.
 ```bash
 cd examples/polyrepo-backend-strawberry
 python -m venv .venv
-.venv/bin/pip install -e "../../packages/python[strawberry]" -e .
+.venv/bin/pip install -e "../../packages/python[strawberry]" -e ".[dev]"
 .venv/bin/sdl-bridge serve
 ```
 
