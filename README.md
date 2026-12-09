@@ -1,5 +1,11 @@
 # `sdl-bridge`
 
+[![CI](https://github.com/higamigu/sdl-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/higamigu/sdl-bridge/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/sdl-bridge)](https://pypi.org/project/sdl-bridge/)
+[![npm @sdl-bridge/core](https://img.shields.io/npm/v/%40sdl-bridge%2Fcore?label=%40sdl-bridge%2Fcore)](https://www.npmjs.com/package/@sdl-bridge/core)
+[![npm @sdl-bridge/cli](https://img.shields.io/npm/v/%40sdl-bridge%2Fcli?label=%40sdl-bridge%2Fcli)](https://www.npmjs.com/package/@sdl-bridge/cli)
+[![npm @sdl-bridge/unplugin](https://img.shields.io/npm/v/%40sdl-bridge%2Funplugin?label=%40sdl-bridge%2Funplugin)](https://www.npmjs.com/package/@sdl-bridge/unplugin)
+
 Dev-only GraphQL SDL synchronization and validation tool that eliminates backend-to-frontend schema drift without touching production runtime code.
 
 - **Zero production footprint:** `sdl-bridge` is a strict dev dependency on the Python backend and is never imported by production application code.
