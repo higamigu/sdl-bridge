@@ -27,6 +27,11 @@ dev = [
   "strawberry-graphql>=0.200.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/higamigu/sdl-bridge"
+Repository = "https://github.com/higamigu/sdl-bridge"
+Issues = "https://github.com/higamigu/sdl-bridge/issues"
+
 [project.scripts]
 sdl-bridge = "sdl_bridge.cli:main"
 

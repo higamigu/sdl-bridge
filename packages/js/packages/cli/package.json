@@ -3,6 +3,18 @@
   "version": "0.1.0",
   "description": "CLI for sdl-bridge: watch and sync GraphQL SDL sources",
   "license": "MIT",
+  "homepage": "https://github.com/higamigu/sdl-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/higamigu/sdl-bridge/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/higamigu/sdl-bridge.git",
+    "directory": "packages/js/packages/cli"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

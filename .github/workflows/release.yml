@@ -1,0 +1,186 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify tag version & test suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches Python and JS package versions
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          python3 - "$TAG_VERSION" <<'PY'
+          import json, pathlib, sys, tomllib
+
+          expected = sys.argv[1]
+          py_version = tomllib.loads(
+              pathlib.Path("packages/python/pyproject.toml").read_text()
+          )["project"]["version"]
+          assert py_version == expected, f"pyproject.toml version {py_version} != tag {expected}"
+
+          for pkg in ("core", "cli", "unplugin"):
+              path = pathlib.Path(f"packages/js/packages/{pkg}/package.json")
+              js_version = json.loads(path.read_text())["version"]
+              assert js_version == expected, f"{path} version {js_version} != tag {expected}"
+
+          print(f"All package versions match tag v{expected}")
+          PY
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python test suite
+        working-directory: packages/python
+        run: |
+          uv venv
+          uv pip install -e ".[dev]"
+          .venv/bin/pytest -q
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: packages/js/pnpm-lock.yaml
+
+      - name: Run JS/TS typecheck, build & E2E tests
+        working-directory: packages/js
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+          pnpm test
+
+  build-python:
+    name: Build Python wheel & sdist
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and sdist
+        working-directory: packages/python
+        run: uv build --out-dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: packages/python/dist/*
+
+  build-js:
+    name: Build & pack npm tarballs
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: packages/js/pnpm-lock.yaml
+
+      - name: Build and pack JS packages
+        working-directory: packages/js
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          mkdir -p release-tarballs
+          pnpm -r --filter "./packages/*" pack --pack-destination "$PWD/release-tarballs"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: js-tarballs
+          path: packages/js/release-tarballs/*.tgz
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [verify, build-python]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Publish to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  publish-npm:
+    name: Publish to npm
+    needs: [verify, build-js]
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+          cache-dependency-path: packages/js/pnpm-lock.yaml
+
+      - name: Build and publish @sdl-bridge/* packages
+        working-directory: packages/js
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm -r --filter "./packages/*" publish --access public --no-git-checks --provenance
+
+  github-release:
+    name: Create GitHub Release
+    needs: [build-python, build-js, publish-pypi, publish-npm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: js-tarballs
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release with packaged artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: release-assets/*
