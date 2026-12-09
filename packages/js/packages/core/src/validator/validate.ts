@@ -553,9 +553,29 @@ function maskGraphQLCommentsAndStrings(body: string): string {
   return characters.join("");
 }
 
+function maskInsideBraces(maskedBody: string): string {
+  const out = [...maskedBody];
+  let depth = 0;
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i];
+    if (ch === "{") {
+      depth += 1;
+      continue;
+    }
+    if (ch === "}") {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (depth > 0 && ch !== "\r" && ch !== "\n") {
+      out[i] = " ";
+    }
+  }
+  return out.join("");
+}
+
 function rawNameOccurrences(template: PluckedTemplate): NameOccurrence[] {
   const occurrences: NameOccurrence[] = [];
-  const body = maskGraphQLCommentsAndStrings(template.body);
+  const body = maskInsideBraces(maskGraphQLCommentsAndStrings(template.body));
   const patterns: Array<{
     kind: "operation" | "fragment";
     pattern: RegExp;
@@ -778,7 +798,16 @@ function prepareClientDirectives(
   const skippedNodes = new Set<FieldNode>(
     skipped.map((entry) => entry.node),
   );
-  const cleaned = visit(document, {
+  const clientOnlyVars = new Set<string>();
+  for (const node of skippedNodes) {
+    visit(node, {
+      Variable(v) {
+        clientOnlyVars.add(v.name.value);
+      },
+    });
+  }
+
+  let cleaned = visit(document, {
     Directive(node) {
       if (clientDirectives.has(node.name.value)) {
         return null;
@@ -790,6 +819,26 @@ function prepareClientDirectives(
       }
     },
   }) as DocumentNode;
+
+  if (clientOnlyVars.size > 0) {
+    const stillUsedVars = new Set<string>();
+    visit(cleaned, {
+      VariableDefinition() {
+        return false;
+      },
+      Variable(v) {
+        stillUsedVars.add(v.name.value);
+      },
+    });
+    cleaned = visit(cleaned, {
+      VariableDefinition(def) {
+        const name = def.variable.name.value;
+        if (clientOnlyVars.has(name) && !stillUsedVars.has(name)) {
+          return null;
+        }
+      },
+    }) as DocumentNode;
+  }
 
   return { document: ensureNonEmptySelectionSets(cleaned), skipped };
 }

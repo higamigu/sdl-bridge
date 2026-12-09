@@ -207,13 +207,13 @@ function placeFragmentNameInBlank(blanked: string, fragmentName: string): string
       );
     }
     if (relativeNewline === -1) {
-      return fragmentName;
+      return fragmentName + blanked.replace(/[^\r\n]/g, "");
     }
     lineStart =
       lineEnd +
       (blanked[lineEnd] === "\r" && blanked[lineEnd + 1] === "\n" ? 2 : 1);
     if (lineStart >= blanked.length) {
-      return fragmentName;
+      return fragmentName + blanked.replace(/[^\r\n]/g, "");
     }
   }
 }
@@ -850,6 +850,7 @@ function buildTemplate(
   let body = code.slice(bodyStart, bodyEnd);
   const diagnostics: PluckDiagnostic[] = [];
   let dynamic = false;
+  let offsetDelta = 0;
 
   for (const [index, expression] of raw.expressions.entries()) {
     const spanStart = raw.quasiEnds[index];
@@ -862,8 +863,8 @@ function buildTemplate(
     ) {
       continue;
     }
-    const relativeStart = spanStart - bodyStart;
-    const relativeEnd = spanEnd - bodyStart;
+    const relativeStart = spanStart - bodyStart + offsetDelta;
+    const relativeEnd = spanEnd - bodyStart + offsetDelta;
     const originalSpan = body.slice(relativeStart, relativeEnd);
     const fragmentName = staticFragmentName(expression, symbols);
 
@@ -882,6 +883,7 @@ function buildTemplate(
         body.slice(0, relativeStart) +
         replacement +
         body.slice(relativeEnd);
+      offsetDelta += replacement.length - originalSpan.length;
       continue;
     }
 
