@@ -134,7 +134,7 @@ jobs:
           packages-dir: dist/
 
   publish-npm:
-    name: Publish to npm
+    name: Stage publish to npm
     needs: [verify, build-js]
     runs-on: ubuntu-latest
     environment: npm
@@ -142,24 +142,22 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: "12.28.0"
-
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          cache: pnpm
-          cache-dependency-path: packages/js/pnpm-lock.yaml
 
-      - name: Build and publish @sdl-bridge/* packages (Trusted Publishing)
-        working-directory: packages/js
+      - uses: actions/download-artifact@v4
+        with:
+          name: js-tarballs
+          path: tarballs
+
+      - name: Stage publish @sdl-bridge/* tarballs (Trusted Publishing)
         run: |
-          pnpm install --frozen-lockfile
-          pnpm build
-          pnpm -r --filter "./packages/*" publish --access public --no-git-checks --provenance
+          for pkg in sdl-bridge-core sdl-bridge-cli sdl-bridge-unplugin; do
+            tgz=$(ls tarballs/${pkg}-*.tgz)
+            echo "Staging $tgz..."
+            npm stage publish "$tgz" --access public --provenance
+          done
 
   github-release:
     name: Create GitHub Release
