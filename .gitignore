@@ -1,0 +1,20 @@
+# Superpowers SDD scratch workspace
+.superpowers/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+dist/
+build/
+
+# Node / pnpm
+node_modules/
+*.tsbuildinfo
+.turbo/
+
+# OS / Editor
+.DS_Store
+*.swp
