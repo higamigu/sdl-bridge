@@ -53,6 +53,7 @@ def _extract_or_fail(
             target,
             adapter=adapter or config.adapter,
             sort_schema=False if no_sort else config.sort_schema,
+            pythonpath=config.pythonpath,
             env_file=env_file or config.env_file,
             timeout=config.worker_timeout_s,
         )
