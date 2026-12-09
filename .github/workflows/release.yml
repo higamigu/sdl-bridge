@@ -154,7 +154,7 @@ jobs:
       - name: Stage publish @sdl-bridge/* tarballs (Trusted Publishing)
         run: |
           for pkg in sdl-bridge-core sdl-bridge-cli sdl-bridge-unplugin; do
-            tgz=$(ls tarballs/${pkg}-*.tgz)
+            tgz=$(ls ./tarballs/${pkg}-*.tgz)
             echo "Staging $tgz..."
             npm stage publish "$tgz" --access public --provenance
           done
