@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { atomicWriteFile } from "../atomic-fs.js";
 import type { CodegenOutputConfig } from "../config.js";
 import { PipelineError } from "../errors.js";
-import { hashBytes } from "../hash.js";
+import { hashArtifactText } from "../hash.js";
 import { toPosixRelative } from "../lockfile.js";
 import type { Logger } from "../logger.js";
 
@@ -52,12 +52,23 @@ export interface CodegenRunOptions {
   dependencies?: CodegenDependencies;
 }
 
+export interface CodegenGeneratedFile {
+  /** Absolute destination path. */
+  path: string;
+  /** POSIX path relative to the config directory (lockfile key). */
+  relativePath: string;
+  /** Lowercase SHA-256 of the LF-normalized UTF-8 content. */
+  hash: string;
+  /** Exact content emitted by codegen (written only by `runCodegen`). */
+  content: string;
+}
+
 export interface CodegenArtifact {
   /** Absolute path that was written. */
   path: string;
   /** POSIX path relative to the config directory (lockfile key). */
   relativePath: string;
-  /** Lowercase SHA-256 of the written UTF-8 content. */
+  /** Lowercase SHA-256 of the written UTF-8 content (LF-normalized). */
   hash: string;
 }
 
@@ -98,18 +109,18 @@ function resolveOutputPath(workingDir: string, filename: string): string {
 }
 
 /**
- * Run `@graphql-codegen/cli` in memory (`generate(config, false)`) and write every
- * emitted file atomically. The resolved SDL staging path is always injected as
- * `schema`; `configFile` contents are preserved apart from that override.
+ * Run `@graphql-codegen/cli` in memory (`generate(config, false)`) and return
+ * every emitted file without touching the filesystem. The resolved SDL staging
+ * path is always injected as `schema`; `configFile` contents are preserved
+ * apart from that override.
  */
-export async function runCodegen(
+export async function generateCodegen(
   options: CodegenRunOptions,
-): Promise<CodegenArtifact[]> {
+): Promise<CodegenGeneratedFile[]> {
   const configDir = path.resolve(options.configDir);
   const schemaPath = path.resolve(options.schemaPath);
   const sourceLabel = `[${options.sourceName}]`;
   const dependencies = options.dependencies ?? {};
-  const writeFile = dependencies.writeFile ?? atomicWriteFile;
 
   let cli: CodegenCliModule;
   try {
@@ -204,7 +215,7 @@ export async function runCodegen(
     );
   }
 
-  const artifacts: CodegenArtifact[] = [];
+  const generated: CodegenGeneratedFile[] = [];
   for (const file of emitted ?? []) {
     if (
       typeof file !== "object" ||
@@ -231,19 +242,46 @@ export async function runCodegen(
 
     const absolutePath = resolveOutputPath(workingDir, file.filename);
     const relativePath = toPosixRelative(configDir, absolutePath);
-    const hash = hashBytes(file.content);
+    generated.push({
+      path: absolutePath,
+      relativePath,
+      hash: hashArtifactText(file.content),
+      content: file.content,
+    });
+  }
+
+  return generated;
+}
+
+/**
+ * Generate every codegen output in memory, then write each file atomically.
+ * Artifact hashes are LF-normalized so Windows checkouts stay comparable.
+ */
+export async function runCodegen(
+  options: CodegenRunOptions,
+): Promise<CodegenArtifact[]> {
+  const generated = await generateCodegen(options);
+  const sourceLabel = `[${options.sourceName}]`;
+  const writeFile = options.dependencies?.writeFile ?? atomicWriteFile;
+  const artifacts: CodegenArtifact[] = [];
+
+  for (const file of generated) {
     try {
-      await writeFile(absolutePath, file.content);
+      await writeFile(file.path, file.content);
     } catch (error) {
       throw new PipelineError(
-        `${sourceLabel} failed to write codegen output ${absolutePath}: ${errorMessage(error)}`,
+        `${sourceLabel} failed to write codegen output ${file.path}: ${errorMessage(error)}`,
         { cause: error },
       );
     }
     options.logger?.debug(
-      `${sourceLabel} wrote codegen output ${relativePath} (${hash.slice(0, 12)})`,
+      `${sourceLabel} wrote codegen output ${file.relativePath} (${file.hash.slice(0, 12)})`,
     );
-    artifacts.push({ path: absolutePath, relativePath, hash });
+    artifacts.push({
+      path: file.path,
+      relativePath: file.relativePath,
+      hash: file.hash,
+    });
   }
 
   return artifacts;

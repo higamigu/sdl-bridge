@@ -14,7 +14,7 @@ import type {
   SourceEndpoint,
   StalePolicy,
 } from "./config.js";
-import { hashBytes, isSha256Hex } from "./hash.js";
+import { hashArtifactBytes, isSha256Hex } from "./hash.js";
 import {
   DEFAULT_LOCKFILE_NAME,
   resolveAgainstConfigDir,
@@ -32,7 +32,15 @@ import {
   type SourceReport,
   type ValidationReport,
 } from "./validator/diagnostics.js";
-import { validate, type ValidateOptions } from "./validator/validate.js";
+import {
+  resolveSdlPath,
+  validate,
+  type ValidateOptions,
+} from "./validator/validate.js";
+import {
+  generateCodegen,
+  type CodegenDependencies,
+} from "./pipeline/codegen.js";
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 1500;
 export const DEFAULT_STALE_POLICY: StalePolicy = "if-reachable";
@@ -47,8 +55,12 @@ export interface CheckOptions extends ValidateOptions {
   tamperCheck?: boolean;
   /** Reachability probe timeout. Default: 1500ms. */
   probeTimeoutMs?: number;
+  /** Verify codegen outputs by generating in memory without writing files. */
+  artifacts?: boolean;
   /** Injectable fetch implementation, primarily for tests. */
   fetchImpl?: FetchLike;
+  /** Injectable codegen module/writer overrides, primarily for tests. */
+  codegenDependencies?: CodegenDependencies;
   logger?: Logger;
 }
 
@@ -116,7 +128,7 @@ async function tamperDiagnostics(
       });
       continue;
     }
-    const actualHash = hashBytes(bytes);
+    const actualHash = hashArtifactBytes(bytes);
     if (actualHash !== expectedHash) {
       diagnostics.push({
         code: "TAMPERED_ARTIFACT",
@@ -126,6 +138,108 @@ async function tamperDiagnostics(
           `(lockfile ${expectedHash.slice(0, 12)}, disk ${actualHash.slice(0, 12)}).`,
         source: sourceName,
         file: artifactPath,
+        hint: `Run: npx sdl-bridge sync --source ${sourceName}`,
+      });
+    }
+  }
+  return diagnostics;
+}
+
+/**
+ * `check --artifacts`: generate codegen outputs in memory against the local SDL
+ * and compare them with the working tree and lockfile, without writing anything.
+ */
+async function artifactFreshnessDiagnostics(
+  sourceName: string,
+  sourceConfig: SourceConfig,
+  configDir: string,
+  entry: LockfileSourceEntry | undefined,
+  options: {
+    codegenDependencies?: CodegenDependencies;
+    logger?: Logger;
+  },
+): Promise<Diagnostic[]> {
+  const codegenConfig = sourceConfig.outputs.codegen;
+  if (codegenConfig === undefined) {
+    return [];
+  }
+
+  const sdlPath = resolveSdlPath(sourceName, sourceConfig, configDir);
+  const sdlBytes = await readFileIfExists(sdlPath);
+  if (sdlBytes === null) {
+    // Validation already reports SDL_MISSING; generation cannot run.
+    return [];
+  }
+
+  let generated;
+  try {
+    generated = await generateCodegen({
+      sourceName,
+      configDir,
+      config: codegenConfig,
+      schemaPath: sdlPath,
+      documents: sourceConfig.documents,
+      ...(options.logger === undefined ? {} : { logger: options.logger }),
+      ...(options.codegenDependencies === undefined
+        ? {}
+        : { dependencies: options.codegenDependencies }),
+    });
+  } catch (error) {
+    return [
+      {
+        code: "RUNTIME_ERROR",
+        severity: "error",
+        message: `Failed to generate codegen artifacts for source "${sourceName}": ${errorMessage(error)}`,
+        source: sourceName,
+        hint: `Run: npx sdl-bridge sync --source ${sourceName}`,
+      },
+    ];
+  }
+
+  const diagnostics: Diagnostic[] = [];
+  for (const file of generated) {
+    const reasons: string[] = [];
+    let diskBytes: Buffer | null;
+    try {
+      diskBytes = await readFileIfExists(file.path);
+    } catch (error) {
+      diagnostics.push({
+        code: "RUNTIME_ERROR",
+        severity: "error",
+        message: `Failed to read generated artifact ${file.relativePath}: ${errorMessage(error)}`,
+        source: sourceName,
+        file: file.relativePath,
+      });
+      continue;
+    }
+
+    if (diskBytes === null) {
+      reasons.push("the file is missing");
+    } else {
+      const diskHash = hashArtifactBytes(diskBytes);
+      if (diskHash !== file.hash) {
+        reasons.push(
+          `disk content ${diskHash.slice(0, 12)} does not match generated content ${file.hash.slice(0, 12)}`,
+        );
+      }
+    }
+
+    const lockedHash = entry?.artifacts[file.relativePath];
+    if (lockedHash === undefined) {
+      reasons.push("the lockfile has no entry for it");
+    } else if (lockedHash !== file.hash) {
+      reasons.push(
+        `lockfile ${lockedHash.slice(0, 12)} does not match generated content ${file.hash.slice(0, 12)}`,
+      );
+    }
+
+    if (reasons.length > 0) {
+      diagnostics.push({
+        code: "STALE_ARTIFACT",
+        severity: "error",
+        message: `Generated artifact is stale: ${file.relativePath} (${reasons.join("; ")}).`,
+        source: sourceName,
+        file: file.relativePath,
         hint: `Run: npx sdl-bridge sync --source ${sourceName}`,
       });
     }
@@ -461,10 +575,30 @@ export async function check(
     }
     const report = sources[sourceName]!;
     const entry = lockfile.sources[sourceName];
+    const validationHasErrors = report.diagnostics.some(
+      (diagnostic) => diagnostic.severity === "error",
+    );
 
     if (tamperEnabled) {
       report.diagnostics.push(
         ...(await tamperDiagnostics(sourceName, entry, configDir)),
+      );
+    }
+
+    if (options.artifacts === true && !validationHasErrors) {
+      report.diagnostics.push(
+        ...(await artifactFreshnessDiagnostics(
+          sourceName,
+          sourceConfig,
+          configDir,
+          entry,
+          {
+            ...(options.codegenDependencies === undefined
+              ? {}
+              : { codegenDependencies: options.codegenDependencies }),
+            ...(options.logger === undefined ? {} : { logger: options.logger }),
+          },
+        )),
       );
     }
 

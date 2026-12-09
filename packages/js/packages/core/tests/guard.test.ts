@@ -226,6 +226,34 @@ describe("guard/check", () => {
     ).toMatchObject({ file: "generated/types.ts" });
   });
 
+  it("accepts CRLF-converted text artifacts but still detects real edits", async () => {
+    const content = "line one\nline two\n";
+    const artifacts = {
+      "generated/schema.graphql": hashBytes(SCHEMA_V1),
+      "generated/types.ts": hashBytes(content),
+    };
+    const config = await setup({
+      artifacts,
+      stalePolicy: "off",
+    });
+
+    // Simulate a Windows `core.autocrlf=true` checkout.
+    await write("generated/types.ts", content.replaceAll("\n", "\r\n"));
+    await write("generated/schema.graphql", SCHEMA_V1.replaceAll("\n", "\r\n"));
+    const clean = await check({ config, configDir: directory });
+    expect(clean.exitCode).toBe(0);
+    expect(clean.diagnostics).toEqual([]);
+
+    await write("generated/types.ts", "line one\nline two\nline three\n");
+    const edited = await check({ config, configDir: directory });
+    expect(edited.exitCode).toBe(3);
+    expect(
+      edited.diagnostics.find(
+        (diagnostic) => diagnostic.code === "TAMPERED_ARTIFACT",
+      ),
+    ).toMatchObject({ file: "generated/types.ts", severity: "error" });
+  });
+
   it("skips tamper checking when disabled by config or CLI", async () => {
     const artifacts = {
       "generated/schema.graphql": hashBytes(SCHEMA_V1),

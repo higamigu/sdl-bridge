@@ -1,6 +1,7 @@
 export * from "./atomic-fs.js";
 export * from "./config.js";
 export * from "./connectors/command.js";
+export * from "./connectors/documents.js";
 export * from "./connectors/file.js";
 export * from "./connectors/http.js";
 export * from "./coordinator.js";
@@ -11,6 +12,7 @@ export * from "./lockfile.js";
 export * from "./logger.js";
 export * from "./pipeline/codegen.js";
 export * from "./pipeline/custom.js";
+export * from "./pipeline/inputs.js";
 export * from "./pipeline/runner.js";
 export * from "./validator/diagnostics.js";
 export * from "./validator/pluck.js";

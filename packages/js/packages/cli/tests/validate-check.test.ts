@@ -1,5 +1,6 @@
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { hashBytes, type SdlBridgeConfig } from "@sdl-bridge/core";
 import { runCli, type CliIO } from "../src/index.js";
@@ -280,6 +281,107 @@ describe("sdl-bridge validate/check CLI", () => {
       ),
     ).toBe(0);
   });
+
+  it("check --artifacts detects stale codegen output and passes after sync", async () => {
+    const coreNodeModules = fileURLToPath(
+      new URL("../../core/node_modules", import.meta.url),
+    );
+    await fs.symlink(
+      coreNodeModules,
+      path.join(directory, "node_modules"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    await write("schema.graphql", SCHEMA_V1);
+    await write(
+      "src/query.ts",
+      [
+        'import { gql } from "graphql-tag";',
+        "",
+        "export const Q = gql`",
+        "  query Hello {",
+        "    hello",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+    await writeConfig({
+      stalePolicy: "off",
+      sources: {
+        core: {
+          source: { type: "file", path: "schema.graphql" },
+          documents: ["src/**/*.ts"],
+          outputs: {
+            sdl: { path: "generated/schema.graphql" },
+            codegen: {
+              generates: {
+                "generated/types.ts": {
+                  plugins: ["typescript", "typescript-operations"],
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const synced = captureIo();
+    expect(
+      await runCli(["sync", "--config", configPath, "--log-level", "silent"], synced.io),
+    ).toBe(0);
+
+    const fresh = captureIo();
+    expect(
+      await runCli(
+        ["check", "--config", configPath, "--artifacts", "--format", "json"],
+        fresh.io,
+      ),
+    ).toBe(0);
+
+    await write(
+      "src/query.ts",
+      [
+        'import { gql } from "graphql-tag";',
+        "",
+        "export const Q = gql`",
+        "  query HelloAgain {",
+        "    hello",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+    const stale = captureIo();
+    expect(
+      await runCli(
+        ["check", "--config", configPath, "--artifacts", "--format", "json"],
+        stale.io,
+      ),
+    ).toBe(3);
+    const parsed = JSON.parse(stale.stdout()) as {
+      diagnostics: Array<{ code: string; hint?: string }>;
+    };
+    const diagnostic = parsed.diagnostics.find(
+      (entry) => entry.code === "STALE_ARTIFACT",
+    );
+    expect(diagnostic).toBeDefined();
+    expect(diagnostic?.hint).toBe("Run: npx sdl-bridge sync --source core");
+
+    const resynced = captureIo();
+    expect(
+      await runCli(
+        ["sync", "--config", configPath, "--log-level", "silent"],
+        resynced.io,
+      ),
+    ).toBe(0);
+    const afterSync = captureIo();
+    expect(
+      await runCli(
+        ["check", "--config", configPath, "--artifacts", "--format", "json"],
+        afterSync.io,
+      ),
+    ).toBe(0);
+  }, 60_000);
 
   it("routes check --ci to ciSource under strict", async () => {
     await write("generated/schema.graphql", SCHEMA_V1);

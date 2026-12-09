@@ -7,7 +7,7 @@ import {
   type CommandRunResult,
 } from "../connectors/command.js";
 import { PipelineError } from "../errors.js";
-import { hashBytes } from "../hash.js";
+import { hashArtifactBytes } from "../hash.js";
 import { toPosixRelative } from "../lockfile.js";
 import type { Logger } from "../logger.js";
 
@@ -98,7 +98,7 @@ export async function runCustomHook(
         `${sourceLabel} custom command did not produce declared output ${relativePath}`,
       );
     }
-    const hash = hashBytes(bytes);
+    const hash = hashArtifactBytes(bytes);
     options.logger?.debug(
       `${sourceLabel} tracked custom output ${relativePath} (${hash.slice(0, 12)})`,
     );

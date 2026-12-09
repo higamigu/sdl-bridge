@@ -173,6 +173,94 @@ describe("config", () => {
     expect(() => validateConfig(badCodegen)).toThrow(/configFile or generates/);
   });
 
+  it("rejects duplicate output destinations across sources and names both", () => {
+    const configPath = path.join(directory, "sdl-bridge.config.json");
+    const duplicateSdl: SdlBridgeConfig = {
+      sources: {
+        alpha: {
+          source: { type: "file", path: "a.graphql" },
+          documents: [],
+          outputs: { sdl: { path: "generated/schema.graphql" } },
+        },
+        beta: {
+          source: { type: "file", path: "b.graphql" },
+          documents: [],
+          outputs: { sdl: { path: "./generated/schema.graphql" } },
+        },
+      },
+    };
+    expect(() => validateConfig(duplicateSdl, configPath)).toThrow(/alpha/);
+    expect(() => validateConfig(duplicateSdl, configPath)).toThrow(/beta/);
+
+    const duplicateCodegen: SdlBridgeConfig = {
+      sources: {
+        alpha: {
+          source: { type: "file", path: "a.graphql" },
+          documents: [],
+          outputs: {
+            sdl: { path: "generated/alpha.graphql" },
+            codegen: { generates: { "generated/types.ts": {} } },
+          },
+        },
+        beta: {
+          source: { type: "file", path: "b.graphql" },
+          documents: [],
+          outputs: {
+            sdl: { path: "generated/beta.graphql" },
+            codegen: { generates: { "generated/types.ts": {} } },
+          },
+        },
+      },
+    };
+    expect(() => validateConfig(duplicateCodegen, configPath)).toThrow(
+      /alpha[\s\S]*beta|beta[\s\S]*alpha/,
+    );
+
+    const duplicateCustom: SdlBridgeConfig = {
+      sources: {
+        alpha: {
+          source: { type: "file", path: "a.graphql" },
+          documents: [],
+          outputs: {
+            sdl: { path: "generated/alpha.graphql" },
+            custom: { command: "true", outputs: ["generated/custom.txt"] },
+          },
+        },
+        beta: {
+          source: { type: "file", path: "b.graphql" },
+          documents: [],
+          outputs: {
+            sdl: { path: "generated/beta.graphql" },
+            custom: { command: "true", outputs: ["./generated/custom.txt"] },
+          },
+        },
+      },
+    };
+    expect(() => validateConfig(duplicateCustom, configPath)).toThrow(/alpha/);
+    expect(() => validateConfig(duplicateCustom, configPath)).toThrow(/beta/);
+
+    // Distinct destinations remain valid.
+    expect(() =>
+      validateConfig(
+        {
+          sources: {
+            alpha: {
+              source: { type: "file", path: "a.graphql" },
+              documents: [],
+              outputs: { sdl: { path: "generated/alpha.graphql" } },
+            },
+            beta: {
+              source: { type: "file", path: "b.graphql" },
+              documents: [],
+              outputs: { sdl: { path: "generated/beta.graphql" } },
+            },
+          },
+        },
+        configPath,
+      ),
+    ).not.toThrow();
+  });
+
   it("validates validation settings", () => {
     expect(() =>
       validateConfig({

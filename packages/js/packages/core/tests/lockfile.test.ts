@@ -12,7 +12,12 @@ import {
   toPosixRelative,
   writeLockfile,
 } from "@sdl-bridge/core";
-import { createTempDir, removeTempDir } from "../../../test-utils/helpers.js";
+import {
+  createTempDir,
+  deferred,
+  removeTempDir,
+  sleep,
+} from "../../../test-utils/helpers.js";
 
 const HASH_A = hashBytes("schema a");
 const HASH_B = hashBytes("schema b");
@@ -50,6 +55,40 @@ describe("lockfile", () => {
     };
     await writeLockfile(lockfilePath, lockfile);
     expect(await readLockfile(lockfilePath)).toEqual(lockfile);
+  });
+
+  it("round-trips an optional inputsHash and rejects malformed values", async () => {
+    const lockfile = {
+      lockfileVersion: 1 as const,
+      sources: {
+        core: {
+          sdlHash: HASH_A,
+          sdlPath: "schema.graphql",
+          updatedAt: new Date().toISOString(),
+          artifacts: {},
+          inputsHash: HASH_B,
+        },
+      },
+    };
+    await writeLockfile(lockfilePath, lockfile);
+    expect(await readLockfile(lockfilePath)).toEqual(lockfile);
+
+    await fs.writeFile(
+      lockfilePath,
+      JSON.stringify({
+        lockfileVersion: 1,
+        sources: {
+          core: {
+            sdlHash: HASH_A,
+            sdlPath: "schema.graphql",
+            updatedAt: new Date().toISOString(),
+            artifacts: {},
+            inputsHash: "nope",
+          },
+        },
+      }),
+    );
+    await expect(readLockfile(lockfilePath)).rejects.toThrow(/inputsHash/);
   });
 
   it("stores sdlPath and artifact keys as POSIX paths relative to the config dir", async () => {
@@ -116,6 +155,69 @@ describe("lockfile", () => {
     });
     await Promise.all([first, second]);
     expect((await manager.getSource("core"))?.sdlHash).toBe(HASH_B);
+  });
+
+  it("serializes overlapping writes from separate managers (cross-process lock)", async () => {
+    const firstWriteStarted = deferred<void>();
+    const slowWriter = async (
+      filePath: string,
+      value: Parameters<typeof writeLockfile>[1],
+    ): Promise<void> => {
+      firstWriteStarted.resolve();
+      await sleep(50);
+      await writeLockfile(filePath, value);
+    };
+    const managerA = new LockfileManager({
+      lockfilePath,
+      configDir: directory,
+      writeLockfile: slowWriter,
+      lockRetryMs: 1,
+    });
+    const managerB = new LockfileManager({
+      lockfilePath,
+      configDir: directory,
+      lockRetryMs: 1,
+    });
+
+    const writeA = managerA.updateSource("alpha", {
+      sdlHash: HASH_A,
+      sdlPath: "out/alpha.graphql",
+      artifacts: { "out/alpha.graphql": HASH_A },
+    });
+    await firstWriteStarted.promise;
+    const writeB = managerB.updateSource("beta", {
+      sdlHash: HASH_B,
+      sdlPath: "out/beta.graphql",
+      artifacts: { "out/beta.graphql": HASH_B },
+    });
+
+    await Promise.all([writeA, writeB]);
+    const lockfile = await readLockfile(lockfilePath);
+    expect(Object.keys(lockfile.sources).sort()).toEqual(["alpha", "beta"]);
+    expect(lockfile.sources.alpha?.sdlHash).toBe(HASH_A);
+    expect(lockfile.sources.beta?.sdlHash).toBe(HASH_B);
+    // The advisory lock is released after every update.
+    await expect(fs.access(`${lockfilePath}.lock`)).rejects.toBeInstanceOf(Error);
+  });
+
+  it("reclaims a stale cross-process lock", async () => {
+    const lockPath = `${lockfilePath}.lock`;
+    await fs.writeFile(lockPath, JSON.stringify({ pid: 1, token: "stale" }));
+    const old = new Date(Date.now() - 5_000);
+    await fs.utimes(lockPath, old, old);
+
+    const manager = new LockfileManager({
+      lockfilePath,
+      configDir: directory,
+      lockStaleMs: 100,
+      lockRetryMs: 1,
+    });
+    await manager.updateSource("core", {
+      sdlHash: HASH_A,
+      sdlPath: "schema.graphql",
+    });
+    expect((await manager.getSource("core"))?.sdlHash).toBe(HASH_A);
+    await expect(fs.access(lockPath)).rejects.toBeInstanceOf(Error);
   });
 
   it("removes sources", async () => {

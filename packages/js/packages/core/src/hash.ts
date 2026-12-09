@@ -35,3 +35,39 @@ export function hashUtf8(text: string): string {
 export function isSha256Hex(value: unknown): value is string {
   return typeof value === "string" && SHA256_HEX_PATTERN.test(value);
 }
+
+function toBuffer(bytes: HashableBytes | string): Buffer {
+  if (typeof bytes === "string") {
+    return Buffer.from(bytes, "utf8");
+  }
+  if (bytes instanceof ArrayBuffer) {
+    return Buffer.from(bytes);
+  }
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/** True when a buffer looks like UTF-8 text (no NUL bytes in its content). */
+function looksLikeText(buffer: Buffer): boolean {
+  return !buffer.includes(0);
+}
+
+/**
+ * Hash a working-tree text artifact with CRLF normalized to LF.
+ *
+ * Git checkouts with `core.autocrlf=true` rewrite committed LF text to CRLF.
+ * Normalizing before hashing keeps those clean checkouts byte-equivalent to
+ * Linux while still detecting any real content edit. Binary artifacts (which
+ * contain NUL bytes) are hashed byte-for-byte.
+ */
+export function hashArtifactBytes(bytes: HashableBytes | string): string {
+  const buffer = toBuffer(bytes);
+  if (!looksLikeText(buffer)) {
+    return hashBytes(buffer);
+  }
+  return hashBytes(buffer.toString("utf8").replaceAll("\r\n", "\n"));
+}
+
+/** Hash generated UTF-8 text with CRLF normalized to LF. */
+export function hashArtifactText(text: string): string {
+  return hashBytes(text.replaceAll("\r\n", "\n"));
+}

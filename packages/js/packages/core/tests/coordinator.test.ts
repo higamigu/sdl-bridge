@@ -217,6 +217,103 @@ describe("BridgeCoordinator", () => {
     );
   });
 
+  it("regenerates codegen when a document changes even if the backend is unchanged", async () => {
+    const sdl = "type Query {\n  hello: String!\n}\n";
+    const hash = hashBytes(sdl);
+    const server = await startHttpServer((request, response) => {
+      if (request.url !== "/schema.graphql") {
+        response.writeHead(404);
+        response.end();
+        return;
+      }
+      const etag = `"sha256-${hash}"`;
+      if (request.headers["if-none-match"] === etag) {
+        response.writeHead(304, { ETag: etag });
+        response.end();
+        return;
+      }
+      response.writeHead(200, {
+        "Content-Type": "text/plain; charset=utf-8",
+        ETag: etag,
+      });
+      response.end(sdl);
+    });
+
+    const queryPath = path.join(directory, "src/query.ts");
+    await fs.mkdir(path.dirname(queryPath), { recursive: true });
+    await fs.writeFile(
+      queryPath,
+      'import { gql } from "graphql-tag";\nexport const Q = gql`query Hello { hello }`;\n',
+    );
+
+    const coordinator = coordinatorFor(
+      configFor({
+        core: {
+          source: {
+            type: "http",
+            url: `${server.url}/schema.graphql`,
+            pollIntervalMs: 60_000,
+          },
+          documents: ["src/**/*.ts"],
+          outputs: {
+            sdl: { path: "generated/schema.graphql" },
+            codegen: { generates: { "generated/types.ts": {} } },
+          },
+        },
+      }),
+      {
+        runnerDependencies: {
+          codegen: {
+            importCodegen: async () => ({
+              generate: async () => [
+                {
+                  filename: "generated/types.ts",
+                  content: await fs.readFile(queryPath, "utf8"),
+                },
+              ],
+            }),
+          },
+        },
+      },
+    );
+
+    try {
+      await coordinator.start();
+      const generatedPath = path.join(directory, "generated/types.ts");
+      await waitFor(async () => {
+        try {
+          return (await fs.readFile(generatedPath, "utf8")).includes("query Hello ");
+        } catch {
+          return false;
+        }
+      });
+      const requestsAfterStart = server.requests.length;
+      expect(requestsAfterStart).toBe(1);
+
+      await fs.writeFile(
+        queryPath,
+        'import { gql } from "graphql-tag";\nexport const Q = gql`query HelloAgain { hello }`;\n',
+      );
+      await waitFor(
+        async () => {
+          try {
+            return (await fs.readFile(generatedPath, "utf8")).includes(
+              "query HelloAgain",
+            );
+          } catch {
+            return false;
+          }
+        },
+        { timeoutMs: 10_000, message: "document watcher did not regenerate types" },
+      );
+      // The regeneration used the cached local SDL, not a new backend fetch.
+      expect(server.requests).toHaveLength(requestsAfterStart);
+    } finally {
+      await coordinator.stop();
+      await server.close();
+    }
+  }, 30_000);
+
   it("validates selected source names", async () => {
     const coordinator = coordinatorFor(
       configFor({

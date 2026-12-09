@@ -1289,7 +1289,7 @@ export async function validate(
 ): Promise<ValidationReport> {
   const configDir = path.resolve(options.configDir ?? process.cwd());
   try {
-    validateConfig(config, options.configPath ?? "<config>");
+    validateConfig(config, options.configPath ?? "<config>", configDir);
   } catch (error) {
     return failureReport(errorMessage(error), { code: "CONFIG_ERROR" });
   }

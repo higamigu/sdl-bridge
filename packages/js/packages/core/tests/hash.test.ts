@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  hashArtifactBytes,
+  hashArtifactText,
   hashBytes,
   hashSdlBytes,
   hashUtf8,
@@ -40,6 +42,18 @@ describe("hashBytes", () => {
   it("does not normalize line endings or trailing whitespace", () => {
     expect(hashBytes("type Query {}\r\n")).not.toBe(hashBytes("type Query {}\n"));
     expect(hashBytes("type Query {}\n\n")).not.toBe(hashBytes("type Query {}\n"));
+  });
+
+  it("normalizes CRLF for text artifacts but keeps binary bytes exact", () => {
+    expect(hashArtifactBytes("line one\r\nline two\r\n")).toBe(
+      hashArtifactBytes("line one\nline two\n"),
+    );
+    expect(hashArtifactText("line one\r\nline two\r\n")).toBe(
+      hashBytes("line one\nline two\n"),
+    );
+
+    const binary = Buffer.from([0x00, 0x0d, 0x0a, 0xff]);
+    expect(hashArtifactBytes(binary)).toBe(hashBytes(binary));
   });
 
   it("recognizes lowercase 64-character SHA-256 values only", () => {

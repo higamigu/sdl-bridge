@@ -182,6 +182,7 @@ export interface CheckCommandOptions extends ValidateCommandOptions {
   ci?: boolean;
   stalePolicy?: string;
   tamperCheck?: boolean;
+  artifacts?: boolean;
 }
 
 function writeFormattedReport(
@@ -256,6 +257,7 @@ export async function runCheckCommand(
         ? {}
         : { stalePolicy: options.stalePolicy as StalePolicy }),
       ...(options.tamperCheck === false ? { tamperCheck: false } : {}),
+      ...(options.artifacts === true ? { artifacts: true } : {}),
       ...(options.source === undefined || options.source.length === 0
         ? {}
         : { sourceNames: options.source }),
@@ -333,6 +335,10 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
       ]),
     )
     .option("--no-tamper-check", "skip verification of tracked artifacts")
+    .option(
+      "--artifacts",
+      "verify codegen outputs are fresh by generating in memory",
+    )
     .addOption(formatOption())
     .addOption(logLevelOption())
     .action(async (options: CheckCommandOptions) => {

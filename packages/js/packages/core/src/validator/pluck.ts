@@ -27,7 +27,7 @@ const TAGGED_FILE_EXTENSIONS = new Set([
   ".cts",
   ".cjs",
 ]);
-const DISCOVERY_IGNORES = ["**/node_modules/**", "**/.git/**", "**/dist/**"];
+export const DISCOVERY_IGNORES = ["**/node_modules/**", "**/.git/**", "**/dist/**"];
 
 /** A GraphQL document extracted from a host file with exact coordinates. */
 export interface PluckedTemplate {
@@ -1114,14 +1114,26 @@ async function pluckFileWithSymbols(
   );
 }
 
-function generatedOutputPaths(sourceConfig: SourceConfig, configDir: string): Set<string> {
+/** Absolute paths (or glob keys) this source generates and must not treat as input. */
+export function generatedOutputPaths(sourceConfig: SourceConfig, configDir: string): Set<string> {
   const outputs = new Set<string>();
   const sdlPath = sourceConfig.outputs.sdl?.path;
   if (sdlPath !== undefined) {
     outputs.add(path.resolve(configDir, sdlPath));
   }
-  for (const generated of Object.keys(sourceConfig.outputs.codegen?.generates ?? {})) {
-    outputs.add(path.resolve(configDir, generated));
+  const codegen = sourceConfig.outputs.codegen;
+  if (codegen !== undefined) {
+    const codegenCwd =
+      typeof codegen.options?.cwd === "string"
+        ? path.resolve(configDir, codegen.options.cwd)
+        : path.resolve(configDir);
+    for (const generated of Object.keys(codegen.generates ?? {})) {
+      outputs.add(
+        path.isAbsolute(generated)
+          ? path.resolve(generated)
+          : path.resolve(codegenCwd, generated),
+      );
+    }
   }
   for (const customOutput of sourceConfig.outputs.custom?.outputs ?? []) {
     outputs.add(path.resolve(configDir, customOutput));

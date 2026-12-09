@@ -6,6 +6,7 @@ import {
   type HttpConnectorOptions,
 } from "./connectors/http.js";
 import { CommandConnector, runCommand } from "./connectors/command.js";
+import { DocumentWatcher } from "./connectors/documents.js";
 import { FileConnector, readSdlFile } from "./connectors/file.js";
 import { ConfigError, ConnectorError } from "./errors.js";
 import {
@@ -19,6 +20,7 @@ import {
   type SourceRunnerDependencies,
   type SyncResult,
 } from "./pipeline/runner.js";
+import { generatedOutputPaths } from "./validator/pluck.js";
 
 export interface BridgeCoordinatorOptions {
   config: SdlBridgeConfig;
@@ -78,6 +80,7 @@ export class BridgeCoordinator {
 
   private readonly runners = new Map<string, SourceRunner>();
   private readonly connectors = new Map<string, StoppableConnector>();
+  private readonly documentWatchers = new Map<string, DocumentWatcher>();
   private running = false;
 
   constructor(options: BridgeCoordinatorOptions) {
@@ -143,6 +146,11 @@ export class BridgeCoordinator {
   /** Abort every connector/watcher and drain in-flight source pipelines. */
   async stop(): Promise<void> {
     this.running = false;
+    const documentWatchers = [...this.documentWatchers.values()];
+    this.documentWatchers.clear();
+    await Promise.allSettled(
+      documentWatchers.map((watcher) => watcher.stop()),
+    );
     const connectors = [...this.connectors.values()];
     this.connectors.clear();
     await Promise.allSettled(connectors.map((connector) => connector.stop()));
@@ -329,7 +337,7 @@ export class BridgeCoordinator {
         });
         this.connectors.set(sourceName, connector);
         await connector.start();
-        return;
+        break;
       }
       case "file": {
         const connector = new FileConnector({
@@ -344,7 +352,7 @@ export class BridgeCoordinator {
         });
         this.connectors.set(sourceName, connector);
         await connector.start();
-        return;
+        break;
       }
       case "command": {
         const connector = new CommandConnector({
@@ -363,8 +371,72 @@ export class BridgeCoordinator {
         });
         this.connectors.set(sourceName, connector);
         await connector.start();
-        return;
+        break;
       }
+    }
+
+    await this.startDocumentWatcher(sourceName, sourceConfig, runner);
+  }
+
+  /**
+   * Codegen outputs also depend on source documents. Watch those documents so
+   * an operation edit regenerates types immediately, even when the backend
+   * keeps returning `304 Not Modified`.
+   */
+  private async startDocumentWatcher(
+    sourceName: string,
+    sourceConfig: SourceConfig,
+    runner: SourceRunner,
+  ): Promise<void> {
+    if (
+      sourceConfig.outputs.codegen === undefined ||
+      sourceConfig.documents.length === 0
+    ) {
+      return;
+    }
+
+    const ignorePaths = new Set<string>([
+      path.resolve(runner.sdlPath),
+      this.lockfile.lockfilePath,
+    ]);
+    for (const generated of generatedOutputPaths(sourceConfig, this.configDir)) {
+      ignorePaths.add(generated);
+    }
+
+    const watcher = new DocumentWatcher({
+      configDir: this.configDir,
+      patterns: sourceConfig.documents,
+      ignorePaths: [...ignorePaths],
+      ...(this.fileDebounceMs === undefined
+        ? {}
+        : { debounceMs: this.fileDebounceMs }),
+      logger: this.logger,
+      onChange: async () => {
+        let payload;
+        try {
+          payload = await readSdlFile(runner.sdlPath);
+        } catch (error) {
+          this.logger.debug(
+            `[${sourceName}] document change ignored: local SDL unavailable (${error instanceof Error ? error.message : String(error)})`,
+          );
+          return;
+        }
+        this.logger.debug(
+          `[${sourceName}] documents changed; regenerating from local SDL`,
+        );
+        await runner.sync(payload);
+      },
+    });
+    this.documentWatchers.set(sourceName, watcher);
+
+    try {
+      await watcher.start();
+    } catch (error) {
+      this.documentWatchers.delete(sourceName);
+      await watcher.stop().catch(() => undefined);
+      this.logger.warn(
+        `[${sourceName}] failed to start document watcher: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 }

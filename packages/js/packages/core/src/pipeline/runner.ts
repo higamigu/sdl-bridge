@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { atomicWriteFile, readFileIfExists } from "../atomic-fs.js";
 import type { SourceConfig } from "../config.js";
 import { PipelineError } from "../errors.js";
-import { hashBytes } from "../hash.js";
+import { hashArtifactBytes, hashBytes } from "../hash.js";
 import {
   resolveLockfilePath,
   toPosixRelative,
@@ -13,6 +13,7 @@ import type { Logger } from "../logger.js";
 import type { SchemaPayload } from "../connectors/http.js";
 import { runCodegen, type CodegenDependencies } from "./codegen.js";
 import { runCustomHook, type CustomDependencies } from "./custom.js";
+import { computeInputsHash } from "./inputs.js";
 
 export const CACHE_DIRECTORY = "node_modules/.cache/sdl-bridge";
 
@@ -189,10 +190,11 @@ export class SourceRunner {
   private async process(payload: SchemaPayload, force: boolean): Promise<SyncResult> {
     const bytes = payload.bytes;
     const hash = hashBytes(bytes);
+    const inputsHash = await this.computeInputsHash(hash);
 
     if (!force) {
       const entry = await this.lockfile.getSource(this.sourceName);
-      if (await this.entryIsCurrent(entry, hash)) {
+      if (await this.entryIsCurrent(entry, hash, inputsHash)) {
         this.logger?.debug(
           `[${this.sourceName}] schema ${hash.slice(0, 12)} unchanged; skipping writes`,
         );
@@ -226,7 +228,7 @@ export class SourceRunner {
 
     const artifacts: Record<string, string> = {};
     if (this.tracksSdlOutput) {
-      artifacts[this.sdlPath] = hash;
+      artifacts[this.sdlPath] = hashArtifactBytes(bytes);
     }
 
     // Exact artifact order: SDL staging, then codegen, then custom, then lockfile.
@@ -277,6 +279,7 @@ export class SourceRunner {
       sdlPath: this.sdlPath,
       updatedAt: this.now().toISOString(),
       artifacts,
+      inputsHash,
     });
     const stored = lockfile.sources[this.sourceName];
 
@@ -302,15 +305,32 @@ export class SourceRunner {
     };
   }
 
+  private async computeInputsHash(sdlHash: string): Promise<string> {
+    return computeInputsHash({
+      sourceConfig: this.sourceConfig,
+      configDir: this.configDir,
+      sdlHash,
+      ignorePaths: [this.lockfile.lockfilePath, this.lockfile.lockPath],
+    });
+  }
+
   private async entryIsCurrent(
     entry: LockfileSourceEntry | undefined,
     hash: string,
+    inputsHash?: string,
   ): Promise<boolean> {
     if (
       entry === undefined ||
       entry.sdlHash !== hash ||
       entry.sdlPath !== this.sdlPathRelative
     ) {
+      return false;
+    }
+
+    // Missing inputsHash means the entry predates freshness tracking; do not
+    // short-circuit so the new record (and any stale artifacts) are refreshed.
+    const expectedInputsHash = inputsHash ?? (await this.computeInputsHash(hash));
+    if (entry.inputsHash !== expectedInputsHash) {
       return false;
     }
 
@@ -324,7 +344,7 @@ export class SourceRunner {
     for (const [artifactPath, expectedHash] of Object.entries(entry.artifacts)) {
       const absolutePath = resolveLockfilePath(this.configDir, artifactPath);
       const bytes = await this.readFile(absolutePath);
-      if (bytes === null || hashBytes(bytes) !== expectedHash) {
+      if (bytes === null || hashArtifactBytes(bytes) !== expectedHash) {
         return false;
       }
     }

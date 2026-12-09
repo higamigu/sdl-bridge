@@ -445,10 +445,95 @@ function validateSourceConfig(
   validateStalePolicy(value.stalePolicy, configPath, `${location}.stalePolicy`);
 }
 
+function normalizeCodegenDestination(
+  key: string,
+  configDir: string,
+  cwd: unknown,
+): string {
+  const workingDir =
+    typeof cwd === "string" && cwd.length > 0
+      ? path.resolve(configDir, cwd)
+      : configDir;
+  return path.isAbsolute(key) ? path.resolve(key) : path.resolve(workingDir, key);
+}
+
+/**
+ * Reject two sources that resolve to the same destination: SDL snapshots,
+ * inline codegen `generates` keys, or custom tracked outputs.
+ */
+function validateUniqueOutputs(
+  sources: Record<string, unknown>,
+  configPath: string,
+  configDir: string,
+): void {
+  const sdlOwners = new Map<string, string>();
+  const codegenOwners = new Map<string, string>();
+  const customOwners = new Map<string, string>();
+
+  const claim = (
+    owners: Map<string, string>,
+    destination: string,
+    sourceName: string,
+    location: string,
+    description: string,
+  ): void => {
+    const existing = owners.get(destination);
+    if (existing !== undefined && existing !== sourceName) {
+      configError(
+        configPath,
+        location,
+        `duplicates ${description} of source "${existing}" (both resolve to ${JSON.stringify(destination)})`,
+      );
+    }
+    if (existing === undefined) {
+      owners.set(destination, sourceName);
+    }
+  };
+
+  for (const [sourceName, sourceValue] of Object.entries(sources)) {
+    const source = sourceValue as SourceConfig;
+    const outputs = source.outputs;
+
+    if (outputs.sdl !== undefined) {
+      claim(
+        sdlOwners,
+        path.resolve(configDir, outputs.sdl.path),
+        sourceName,
+        `sources.${sourceName}.outputs.sdl.path`,
+        "an SDL output path",
+      );
+    }
+
+    const codegen = outputs.codegen;
+    if (codegen?.generates !== undefined) {
+      for (const key of Object.keys(codegen.generates)) {
+        claim(
+          codegenOwners,
+          normalizeCodegenDestination(key, configDir, codegen.options?.cwd),
+          sourceName,
+          `sources.${sourceName}.outputs.codegen.generates`,
+          "a codegen generates target",
+        );
+      }
+    }
+
+    for (const output of outputs.custom?.outputs ?? []) {
+      claim(
+        customOwners,
+        path.resolve(configDir, output),
+        sourceName,
+        `sources.${sourceName}.outputs.custom.outputs`,
+        "a custom output path",
+      );
+    }
+  }
+}
+
 /** Validate an unknown value as an SdlBridgeConfig. Throws ConfigError. */
 export function validateConfig(
   value: unknown,
   configPath = "<memory>",
+  configDir?: string,
 ): asserts value is SdlBridgeConfig {
   if (!isRecord(value)) {
     configError(configPath, "config", "must export an object");
@@ -527,6 +612,17 @@ export function validateConfig(
     }
     validateSourceConfig(value.sources[sourceName], configPath, `sources.${sourceName}`);
   }
+
+  const resolvedConfigDir =
+    configDir ??
+    (configPath === "<memory>" || configPath === "<config>"
+      ? process.cwd()
+      : path.dirname(path.resolve(configPath)));
+  validateUniqueOutputs(
+    value.sources as Record<string, unknown>,
+    configPath,
+    resolvedConfigDir,
+  );
 }
 
 function unwrapDefaultExport(imported: unknown): unknown {
