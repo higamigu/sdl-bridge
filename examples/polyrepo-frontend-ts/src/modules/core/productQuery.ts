@@ -1,6 +1,6 @@
 import { gql } from "graphql-tag";
 
-import type { ProductCardFieldsFragment } from "../graphql/core.generated.js";
+import type { ProductCardFieldsFragment } from "../../graphql/core.generated.js";
 
 export const PRODUCT_QUERY = gql`
   query ProductQuery($id: ID!) {

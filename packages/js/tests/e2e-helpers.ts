@@ -70,9 +70,7 @@ export async function getFreePort(): Promise<number> {
 // ---------------------------------------------------------------------------
 
 export async function createTempDirectory(prefix = "sdl-bridge-e2e-"): Promise<string> {
-  const preferred =
-    process.platform === "win32" ? os.tmpdir() : "/tmp/opencode";
-  const base = process.env.TMPDIR ?? preferred;
+  const base = os.tmpdir();
   await fs.mkdir(base, { recursive: true });
   return fs.mkdtemp(path.join(base, prefix));
 }

@@ -152,24 +152,43 @@ describe("cross-language end-to-end acceptance matrix", () => {
     expect(meta.sdlBytes).toBe(Buffer.byteLength(instance.stdout));
   }, 30_000);
 
-  it("acceptance #2: the missing Strawberry extra exposes its install hint", async () => {
-    // The true "package absent" path is covered by
-    // packages/python/tests/test_adapters.py. This cross-language assertion
-    // pins the UX text the worker/registry surfaces to users.
-    const inventory = await runPythonCli(["adapters", "--json"]);
-    expect(inventory.code).toBe(0);
-    const adapters = JSON.parse(inventory.stdout) as Array<{
-      name: string;
-      available: boolean;
-      installHint: string | null;
-    }>;
-    const strawberry = adapters.find((adapter) => adapter.name === "strawberry");
-    expect(strawberry).toBeDefined();
-    expect(strawberry?.available).toBe(true);
-    expect(strawberry?.installHint).toBe(
-      'pip install "sdl-bridge[strawberry]"',
+  it("acceptance #2: the missing Strawberry extra fails cleanly with its install hint", async () => {
+    const root = await createTempDirectory();
+    ctx.trackDirectory(root);
+    const blocker = path.join(root, "block_strawberry");
+    await writeFile(
+      blocker,
+      "sitecustomize.py",
+      `import importlib.util
+
+_orig_find_spec = importlib.util.find_spec
+
+
+def _blocked_find_spec(name, package=None):
+    if name == "strawberry" or name.startswith("strawberry."):
+        return None
+    return _orig_find_spec(name, package)
+
+
+importlib.util.find_spec = _blocked_find_spec
+`,
     );
-  });
+    await writeFile(
+      blocker,
+      "dummy_schema.py",
+      `schema = object()\n`,
+    );
+
+    const result = await runPythonCli(
+      ["export", "dummy_schema:schema", "--adapter", "strawberry"],
+      {
+        cwd: blocker,
+        env: { PYTHONPATH: blocker },
+      },
+    );
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('pip install "sdl-bridge[strawberry]"');
+  }, 30_000);
 
   it("acceptance #3: third-party entry-point adapters work explicitly and via auto", async () => {
     const root = await createTempDirectory();
