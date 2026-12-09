@@ -274,6 +274,7 @@ function staleDiagnostic(
   const severity: DiagnosticSeverity =
     policy === "strict" || policy === "if-reachable" ? "error" : "warning";
 
+  let reportedStale = false;
   if (probe.health !== undefined) {
     if (probe.health.status === "error" || probe.health.status === "initializing") {
       diagnostics.push({
@@ -305,6 +306,7 @@ function staleDiagnostic(
         source: sourceName,
         hint: `Run: npx sdl-bridge sync --source ${sourceName}`,
       });
+      reportedStale = true;
     }
   }
 
@@ -337,7 +339,7 @@ function staleDiagnostic(
     });
   }
 
-  if (probe.hash !== undefined && expectedHash !== null && probe.hash !== expectedHash) {
+  if (!reportedStale && probe.hash !== undefined && expectedHash !== null && probe.hash !== expectedHash) {
     diagnostics.push({
       code: "STALE_SOURCE",
       severity,

@@ -491,9 +491,16 @@ export async function pluckDocuments(
     ignore: DISCOVERY_IGNORES,
   });
 
+  const generatedDirs = [...generated].map((entry) =>
+    entry.endsWith(path.sep) ? entry : `${entry}${path.sep}`,
+  );
   const files = matches
     .map((match) => path.resolve(match))
-    .filter((match) => !generated.has(match))
+    .filter(
+      (match) =>
+        !generated.has(match) &&
+        !generatedDirs.some((dir) => match.startsWith(dir)),
+    )
     .sort();
   const templates: PluckedTemplate[] = [];
   const diagnostics: PluckDiagnostic[] = [];
