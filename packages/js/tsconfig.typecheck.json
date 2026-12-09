@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@sdl-bridge/core": ["./packages/core/src/index.ts"]
+    }
+  },
+  "include": [
+    "vitest.config.ts",
+    "test-utils/**/*.ts",
+    "packages/*/src/**/*.ts",
+    "packages/*/tests/**/*.ts"
+  ]
+}

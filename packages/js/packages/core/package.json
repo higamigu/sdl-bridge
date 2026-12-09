@@ -1,0 +1,28 @@
+{
+  "name": "@sdl-bridge/core",
+  "version": "0.1.0",
+  "description": "Core engine for sdl-bridge: config loading, connectors, lockfile and artifact pipeline",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "chokidar": "^4.0.1",
+    "graphql": "^16.9.0",
+    "jiti": "^2.4.1"
+  }
+}

@@ -1,0 +1,283 @@
+import * as path from "node:path";
+import { atomicWriteFile, readFileIfExists } from "../atomic-fs.js";
+import type { SourceConfig } from "../config.js";
+import { PipelineError } from "../errors.js";
+import { hashBytes } from "../hash.js";
+import {
+  resolveLockfilePath,
+  toPosixRelative,
+  type LockfileManager,
+  type LockfileSourceEntry,
+} from "../lockfile.js";
+import type { Logger } from "../logger.js";
+import type { SchemaPayload } from "../connectors/http.js";
+
+export const CACHE_DIRECTORY = "node_modules/.cache/sdl-bridge";
+
+export type SyncStatus = "written" | "unchanged" | "coalesced";
+
+export interface SyncResult {
+  source: string;
+  status: SyncStatus;
+  hash: string;
+  sdlPath: string;
+  artifacts: Record<string, string>;
+}
+
+export interface SourceRunnerDependencies {
+  atomicWrite?: (
+    filePath: string,
+    data: string | Uint8Array | ArrayBuffer,
+  ) => Promise<void>;
+  readFile?: (filePath: string) => Promise<Buffer | null>;
+  now?: () => Date;
+}
+
+export interface SourceRunnerOptions {
+  sourceName: string;
+  sourceConfig: SourceConfig;
+  configDir: string;
+  lockfile: LockfileManager;
+  /** Override for the cache fallback directory (absolute or config-relative). */
+  cacheDir?: string;
+  logger?: Logger;
+  dependencies?: SourceRunnerDependencies;
+}
+
+interface QueueJob {
+  payload: SchemaPayload;
+  force: boolean;
+  resolve: (result: SyncResult) => void;
+  reject: (error: unknown) => void;
+}
+
+export interface SyncOptions {
+  /** Bypass the hash/artifact short-circuit and rewrite every artifact. */
+  force?: boolean;
+}
+
+/**
+ * Owns one source's artifact pipeline. Jobs for a source are strictly serial;
+ * while a job runs, newer jobs coalesce into a single trailing job.
+ */
+export class SourceRunner {
+  readonly sourceName: string;
+  readonly sdlPath: string;
+  readonly sdlPathRelative: string;
+
+  private readonly sourceConfig: SourceConfig;
+  private readonly configDir: string;
+  private readonly lockfile: LockfileManager;
+  private readonly logger: Logger | undefined;
+  private readonly writeFile: NonNullable<SourceRunnerDependencies["atomicWrite"]>;
+  private readonly readFile: NonNullable<SourceRunnerDependencies["readFile"]>;
+  private readonly now: NonNullable<SourceRunnerDependencies["now"]>;
+  private readonly tracksSdlOutput: boolean;
+
+  private readonly queue: QueueJob[] = [];
+  private draining = false;
+  private idleResolvers: Array<() => void> = [];
+
+  constructor(options: SourceRunnerOptions) {
+    this.sourceName = options.sourceName;
+    this.sourceConfig = options.sourceConfig;
+    this.configDir = path.resolve(options.configDir);
+    this.lockfile = options.lockfile;
+    this.logger = options.logger;
+    this.writeFile = options.dependencies?.atomicWrite ?? atomicWriteFile;
+    this.readFile = options.dependencies?.readFile ?? readFileIfExists;
+    this.now = options.dependencies?.now ?? (() => new Date());
+    this.tracksSdlOutput = options.sourceConfig.outputs.sdl !== undefined;
+
+    const cacheDirectory =
+      options.cacheDir === undefined
+        ? path.join(this.configDir, CACHE_DIRECTORY)
+        : path.isAbsolute(options.cacheDir)
+          ? options.cacheDir
+          : path.resolve(this.configDir, options.cacheDir);
+
+    this.sdlPath = this.tracksSdlOutput
+      ? path.resolve(this.configDir, options.sourceConfig.outputs.sdl!.path)
+      : path.join(
+          cacheDirectory,
+          `${encodeURIComponent(options.sourceName)}.schema.graphql`,
+        );
+    this.sdlPathRelative = toPosixRelative(this.configDir, this.sdlPath);
+  }
+
+  /** Queue a schema payload. Resolves when this generation has been handled. */
+  sync(payload: SchemaPayload, options: SyncOptions = {}): Promise<SyncResult> {
+    return new Promise<SyncResult>((resolve, reject) => {
+      if (this.queue.length > 0) {
+        // Intermediate updates coalesce: keep only the newest trailing job.
+        const replaced = this.queue.pop()!;
+        replaced.resolve(this.coalescedResult(replaced.payload));
+      }
+      this.queue.push({ payload, force: options.force ?? false, resolve, reject });
+      void this.drain();
+    });
+  }
+
+  /** Resolve once no job is running and the coalescing queue is empty. */
+  async idle(): Promise<void> {
+    if (!this.draining && this.queue.length === 0) {
+      return;
+    }
+    await new Promise<void>((resolve) => this.idleResolvers.push(resolve));
+  }
+
+  /** True when the lockfile entry and every tracked file still match `hash`. */
+  async localStateIsCurrent(hash: string): Promise<boolean> {
+    const entry = await this.lockfile.getSource(this.sourceName);
+    return this.entryIsCurrent(entry, hash);
+  }
+
+  /**
+   * Return an "unchanged" result when local state is intact, otherwise null.
+   * Used after a 304 so the caller can decide whether to force a download.
+   */
+  async unchangedResult(hash: string): Promise<SyncResult | null> {
+    const entry = await this.lockfile.getSource(this.sourceName);
+    if (!(await this.entryIsCurrent(entry, hash))) {
+      return null;
+    }
+    return {
+      source: this.sourceName,
+      status: "unchanged",
+      hash,
+      sdlPath: this.sdlPathRelative,
+      artifacts: entry?.artifacts ?? {},
+    };
+  }
+
+  private async drain(): Promise<void> {
+    if (this.draining) {
+      return;
+    }
+    this.draining = true;
+    try {
+      while (this.queue.length > 0) {
+        const job = this.queue.shift()!;
+        try {
+          job.resolve(await this.process(job.payload, job.force));
+        } catch (error) {
+          job.reject(error);
+        }
+      }
+    } finally {
+      this.draining = false;
+      if (this.queue.length === 0) {
+        const resolvers = this.idleResolvers;
+        this.idleResolvers = [];
+        for (const resolve of resolvers) {
+          resolve();
+        }
+      }
+    }
+  }
+
+  private async process(payload: SchemaPayload, force: boolean): Promise<SyncResult> {
+    const bytes = payload.bytes;
+    const hash = hashBytes(bytes);
+
+    if (!force) {
+      const entry = await this.lockfile.getSource(this.sourceName);
+      if (await this.entryIsCurrent(entry, hash)) {
+        this.logger?.debug(
+          `[${this.sourceName}] schema ${hash.slice(0, 12)} unchanged; skipping writes`,
+        );
+        return {
+          source: this.sourceName,
+          status: "unchanged",
+          hash,
+          sdlPath: this.sdlPathRelative,
+          artifacts: entry?.artifacts ?? {},
+        };
+      }
+    }
+
+    if (
+      this.sourceConfig.outputs.codegen !== undefined ||
+      this.sourceConfig.outputs.custom !== undefined
+    ) {
+      // Phase 3 wires codegen/custom generation into this point. The SDL
+      // staging file (or cache fallback) is still written first so later
+      // stages always operate on canonical, atomic bytes.
+      this.logger?.debug(
+        `[${this.sourceName}] codegen/custom outputs are not executed in this phase`,
+      );
+    }
+
+    try {
+      await this.writeFile(this.sdlPath, bytes);
+    } catch (error) {
+      throw new PipelineError(
+        `[${this.sourceName}] failed to write SDL to ${this.sdlPath}: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
+
+    const artifacts: Record<string, string> = {};
+    if (this.tracksSdlOutput) {
+      artifacts[this.sdlPath] = hash;
+    }
+
+    const lockfile = await this.lockfile.updateSource(this.sourceName, {
+      sdlHash: hash,
+      sdlPath: this.sdlPath,
+      updatedAt: this.now().toISOString(),
+      artifacts,
+    });
+    const stored = lockfile.sources[this.sourceName];
+
+    this.logger?.info(
+      `[${this.sourceName}] wrote ${this.sdlPathRelative} (${hash.slice(0, 12)})`,
+    );
+    return {
+      source: this.sourceName,
+      status: "written",
+      hash,
+      sdlPath: this.sdlPathRelative,
+      artifacts: stored?.artifacts ?? {},
+    };
+  }
+
+  private coalescedResult(payload: SchemaPayload): SyncResult {
+    return {
+      source: this.sourceName,
+      status: "coalesced",
+      hash: hashBytes(payload.bytes),
+      sdlPath: this.sdlPathRelative,
+      artifacts: {},
+    };
+  }
+
+  private async entryIsCurrent(
+    entry: LockfileSourceEntry | undefined,
+    hash: string,
+  ): Promise<boolean> {
+    if (
+      entry === undefined ||
+      entry.sdlHash !== hash ||
+      entry.sdlPath !== this.sdlPathRelative
+    ) {
+      return false;
+    }
+
+    // The resolved SDL path is checked even for the cache fallback; only the
+    // cache path itself is excluded from the tamper-tracking artifacts map.
+    const sdlBytes = await this.readFile(this.sdlPath);
+    if (sdlBytes === null || hashBytes(sdlBytes) !== hash) {
+      return false;
+    }
+
+    for (const [artifactPath, expectedHash] of Object.entries(entry.artifacts)) {
+      const absolutePath = resolveLockfilePath(this.configDir, artifactPath);
+      const bytes = await this.readFile(absolutePath);
+      if (bytes === null || hashBytes(bytes) !== expectedHash) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
