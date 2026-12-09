@@ -1,10 +1,80 @@
-# sdl-bridge (Python)
+# `sdl-bridge`
 
-Dev-only GraphQL SDL extraction server for Python backends. See the repository
-`DESIGN.md` for the full protocol and package specification.
+Dev-only GraphQL SDL server, exporter, and schema guard for Python backends with pluggable framework adapters.
+
+- **Zero production footprint:** Strict dev dependency—never imported by production application code.
+- **Pluggable adapters:** Built-in `graphql_core` and optional `sdl-bridge[strawberry]` (`entry_points` under `sdl_bridge.adapters`).
+- **Subprocess-isolated reloads:** Fresh worker subprocess on every file change (`watchfiles`), retaining last-known-good SDL on syntax errors.
+- **Core-owned canonicalization:** Lexicographic sorting, LF normalization, UTF-8 without BOM, and deterministic SHA-256 hashing.
+- **Loopback-only by default:** Binds to `127.0.0.1:4099` and refuses non-loopback hosts unless `--allow-remote` is passed.
+
+---
+
+## Installation
 
 ```bash
-pip install -e "packages/python[dev]"
-sdl-bridge adapters
-sdl-bridge serve app.graphql.schema:schema
+# With Strawberry GraphQL adapter
+pip install "sdl-bridge[strawberry]"
+
+# Core only (raw graphql-core GraphQLSchema or third-party adapters)
+pip install sdl-bridge
 ```
+
+## Configuration (`pyproject.toml`)
+
+```toml
+[tool.sdl_bridge]
+target = "app.graphql.schema:schema"  # or zero-arg factory "app.graphql.schema:create_schema"
+adapter = "auto"                      # "auto" | "strawberry" | "graphql_core" | custom
+host = "127.0.0.1"
+port = 4099
+watch_paths = ["app"]
+snapshot_path = "schema.graphql"
+```
+
+## CLI Commands
+
+| Command | Description |
+|---|---|
+| `sdl-bridge serve [TARGET]` | Start the local HTTP/SSE dev server (`/v1/health`, `/v1/meta`, `/v1/schema.graphql`, `/v1/events`) |
+| `sdl-bridge export [TARGET] [-o PATH]` | One-shot canonical SDL export (stdout or atomic file write) |
+| `sdl-bridge hash [TARGET]` | Print the 64-char canonical SHA-256 hash |
+| `sdl-bridge check [TARGET]` | Compare against `--snapshot PATH` and/or `--no-breaking-against PATH` |
+| `sdl-bridge adapters [--json]` | List discovered `sdl_bridge.adapters` entry points |
+
+### Combining Multiple Strawberry Schemas
+
+If your app exposes separate root schemas (for example `auth_schema` and `public_schema`), combine them in a dev-only target module with `strawberry.tools.merge_types`:
+
+```python
+import strawberry
+from strawberry.tools import merge_types
+from app.graphql.schema import AuthMutation, AuthQuery, PublicMutation
+
+ConsoleMutation = merge_types("ConsoleMutation", (AuthMutation, PublicMutation))
+combined_schema = strawberry.Schema(query=AuthQuery, mutation=ConsoleMutation)
+```
+
+## `pytest` Helpers
+
+```python
+from sdl_bridge.testing import (
+    assert_no_breaking_changes,
+    assert_schema_matches_snapshot,
+    assert_schema_valid,
+)
+
+def test_schema_contract():
+    assert_schema_valid("app.graphql.schema:schema")
+    assert_schema_matches_snapshot("app.graphql.schema:schema", "schema.graphql")
+    assert_no_breaking_changes("app.graphql.schema:schema", "baseline.graphql")
+```
+
+## Documentation & Source
+
+Full documentation, JS/TS frontend packages (`@sdl-bridge/cli`, `@sdl-bridge/core`, `@sdl-bridge/unplugin`), and examples:
+https://github.com/higamigu/sdl-bridge
+
+## License
+
+MIT
