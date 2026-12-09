@@ -14,11 +14,12 @@ jobs:
     name: Python & JS/TS + E2E
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10
         with:
           python-version: "3.12"
+          cache-dependency-glob: "packages/python/pyproject.toml"
 
       - name: Install Python package & run pytest
         working-directory: packages/python
@@ -28,11 +29,11 @@ jobs:
           uv pip install -e ".[dev]"
           .venv/bin/pytest -q
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: "12.28.0"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: pnpm
