@@ -852,3 +852,33 @@ Execute phases strictly in order. Do not start the next phase until all unit/int
 | 11 | **Vue SFC & TS extraction** | Invalid GraphQL fields inside `gql` tagged templates in both a `.vue` `<script setup>` block and a `.ts` file are reported with exact source file line numbers. |
 | 12 | **Non-loopback safety** | Running `sdl-bridge serve --host 0.0.0.0` without `--allow-remote` refuses to start and exits `1`. |
 | 13 | **CI fallback source** | Running `sdl-bridge check --ci --stale-policy strict` resolves `ciSource`, ignores localhost dev URL, exits `2` on drift, and exits `4` if `ciSource` is unreachable. |
+
+
+---
+
+## 9. v0.2.0 Refinements & Implemented Rulings
+
+The following refinements were incorporated across `v0.1.x` and `v0.2.0` based on implementation review and real-world polyrepo evaluation (Vue 3 + Apollo + GraphQL Codegen + Strawberry):
+
+1. **Lockfile Path Normalization & Concurrency:**
+   - All `sdlPath` and `artifacts` keys in `.sdl-bridge.lock.json` are POSIX-normalized paths relative to the config directory.
+   - Cache fallback paths (`node_modules/.cache/sdl-bridge/<source>.schema.graphql`) are excluded from `tamperCheck` when `outputs.sdl` is omitted.
+   - Lockfile read-modify-write operations use both an in-process mutex and a cross-process `.lock` advisory file lock.
+   - Config loading rejects duplicate resolved output destinations across sources.
+2. **Codegen Freshness (`inputsHash`) & Document Watching:**
+   - Each lockfile source entry records an optional `inputsHash` covering `sdlHash`, sorted matched document hashes, serialized `outputs.codegen`/`outputs.custom` config, and `configFile` contents.
+   - Inline `outputs.codegen` inherits `source.documents` when unset. `watch` watches `source.documents` for codegen sources so operation edits regenerate types even when the backend returns `304`.
+   - `sdl-bridge check --artifacts` runs codegen in memory against the local SDL and fails with exit `3` (`STALE_ARTIFACT`) if disk outputs are stale.
+   - Text artifact tamper hashing normalizes `\r\n` to `\n` so Windows `core.autocrlf=true` checkouts do not trigger false `TAMPERED_ARTIFACT` errors.
+3. **Static Fragment Resolution & Per-Document Validation:**
+   - `pluck.ts` resolves `Identifier` (`const FRAG = gql\`...\``) and `MemberExpression` (`const frags = { basic: gql\`...\` }`) fragment interpolations across same-file and relative-imported modules, with `validation.fragmentAliases` as an explicit fallback.
+   - Raw template bodies (including dynamic/skipped templates) are scanned for fragment spreads (`...FragmentName`) and top-level operation/fragment headers (brace-depth aware) so skipped templates never cause false `NoUnusedFragmentsRule` errors or missed duplicate operation names.
+   - Each operation template is validated as its own `DocumentNode` with its transitively referenced fragments (allowing one anonymous operation per template by default, with `validation.requireNamedOperations` for strict named-operation enforcement).
+4. **Apollo `@client` & Configurable Validation Rules:**
+   - `validation.clientDirectives` (default `["client"]`) and `validation.clientSchema` (inline SDL or file path, excluded from document plucking) support client-only fields without false `Unknown directive` / `Cannot query field` errors.
+   - `validation.rules` supports `"off" | "warn" | "error"` policies for `noUnusedFragments` (default `"warn"`), `loneAnonymousOperation` (default `"error"`), and `uniqueOperationNames` (default `"error"`).
+5. **Deterministic Exit Codes, Live Health & Multi-Schema Strawberry:**
+   - `check` computes its top-level exit code deterministically regardless of source order: `5 > 3 > 1 > 4 > 2 > 0`.
+   - Under `stalePolicy: "strict"`, live v1 HTTP endpoints must also report `/v1/health` `status: "ready"` (failing with exit `4` if `"error"` even when a last-known-good SDL is cached).
+   - `sdl-bridge check --offline` is provided as an explicit shorthand for `--stale-policy off`.
+   - Multi-root Strawberry apps (e.g. auth + public schemas) are supported via a combined dev-only target using `strawberry.tools.merge_types` (see `examples/polyrepo-backend-strawberry/app/graphql/combined.py`).

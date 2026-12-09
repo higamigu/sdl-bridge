@@ -1,6 +1,6 @@
 # SDL Bridge v1 design review
 
-Reviewed [DESIGN.md](../DESIGN.md), the rulings in [PLAN.md](../PLAN.md), and the [v1 protocol schema](../protocol/v1-schema.json) at `349b904`. The acceptance cases below are proposed checks for the main agent.
+Reviewed [DESIGN.md](DESIGN.md) and the [v1 protocol schema](../protocol/v1-schema.json) at `349b904`. The acceptance cases below are proposed checks for the main agent.
 
 ## High priority
 

@@ -263,7 +263,7 @@ pnpm build
 pnpm test
 ```
 
-See [DESIGN.md](DESIGN.md) for the full architecture and wire protocol specification, and [protocol/v1-schema.json](protocol/v1-schema.json) for the shared JSON Schema.
+See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture and wire protocol specification, and [protocol/v1-schema.json](protocol/v1-schema.json) for the shared JSON Schema.
 
 ---
 
