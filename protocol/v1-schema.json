@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sdl-bridge.dev/protocol/v1-schema.json",
+  "title": "sdl-bridge Protocol v1 Schemas",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["initializing", "ready", "error"]
+    },
+    "errorInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "message", "traceback", "occurredAt"],
+      "properties": {
+        "type": { "type": "string" },
+        "message": { "type": "string" },
+        "traceback": { "type": "string" },
+        "occurredAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "healthResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocolVersion", "sourceId", "status", "hash"],
+      "properties": {
+        "protocolVersion": { "const": 1 },
+        "sourceId": { "type": "string", "minLength": 1 },
+        "status": { "$ref": "#/$defs/status" },
+        "hash": { "oneOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] }
+      }
+    },
+    "metaResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocolVersion",
+        "sourceId",
+        "adapter",
+        "adapterVersion",
+        "coreVersion",
+        "status",
+        "hash",
+        "updatedAt",
+        "sdlBytes",
+        "error"
+      ],
+      "properties": {
+        "protocolVersion": { "const": 1 },
+        "sourceId": { "type": "string", "minLength": 1 },
+        "adapter": { "type": ["string", "null"] },
+        "adapterVersion": { "type": ["string", "null"] },
+        "coreVersion": { "type": "string" },
+        "status": { "$ref": "#/$defs/status" },
+        "hash": { "oneOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
+        "updatedAt": { "type": ["string", "null"], "format": "date-time" },
+        "sdlBytes": { "type": ["integer", "null"], "minimum": 0 },
+        "error": { "oneOf": [{ "$ref": "#/$defs/errorInfo" }, { "type": "null" }] }
+      }
+    },
+    "lockfileV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lockfileVersion", "sources"],
+      "properties": {
+        "lockfileVersion": { "const": 1 },
+        "sources": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["sdlHash", "sdlPath", "updatedAt", "artifacts"],
+            "properties": {
+              "sdlHash": { "$ref": "#/$defs/sha256" },
+              "sdlPath": { "type": "string", "minLength": 1 },
+              "updatedAt": { "type": "string", "format": "date-time" },
+              "artifacts": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/sha256" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "connectedEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocolVersion", "sourceId", "adapter", "status", "hash", "updatedAt"],
+      "properties": {
+        "protocolVersion": { "const": 1 },
+        "sourceId": { "type": "string", "minLength": 1 },
+        "adapter": { "type": ["string", "null"] },
+        "status": { "$ref": "#/$defs/status" },
+        "hash": { "oneOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
+        "updatedAt": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "schemaUpdatedEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sourceId", "hash", "previousHash", "updatedAt"],
+      "properties": {
+        "sourceId": { "type": "string", "minLength": 1 },
+        "hash": { "$ref": "#/$defs/sha256" },
+        "previousHash": { "oneOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "schemaErrorEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sourceId", "message", "traceback", "servingLastKnownGood", "hash"],
+      "properties": {
+        "sourceId": { "type": "string", "minLength": 1 },
+        "message": { "type": "string" },
+        "traceback": { "type": "string" },
+        "servingLastKnownGood": { "type": "boolean" },
+        "hash": { "oneOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] }
+      }
+    },
+    "heartbeatEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ts"],
+      "properties": {
+        "ts": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

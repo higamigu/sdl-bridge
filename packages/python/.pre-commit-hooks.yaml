@@ -1,0 +1,6 @@
+- id: sdl-bridge-check-snapshot
+  name: Verify GraphQL SDL snapshot matches Python schema
+  entry: sdl-bridge check
+  language: python
+  pass_filenames: false
+  types: [python]
