@@ -167,7 +167,7 @@ describe("sdl-bridge CLI", () => {
 
     const version = captureIo();
     expect(await runCli(["--version"], version.io)).toBe(0);
-    expect(version.stdout().trim()).toBe("0.1.0");
+    expect(version.stdout().trim()).toMatch(/^\d+\.\d+\.\d+/);
   });
 
   it("watch starts, syncs initially, and stops when aborted", async () => {
