@@ -495,10 +495,10 @@ export class HttpConnector {
       return;
     }
 
-    this.lastHash = outcome.payload.hash;
     if (this.options.onSchema !== undefined) {
       await this.options.onSchema(outcome.payload, reason);
     }
+    this.lastHash = outcome.payload.hash;
   }
 
   private async streamLoop(): Promise<void> {
@@ -548,6 +548,11 @@ export class HttpConnector {
           this.logger?.warn(
             `Endpoint ${this.options.url} does not expose /v1/events; falling back to ETag polling`,
           );
+          try {
+            await this.refresh("poll");
+          } catch (pollError) {
+            this.reportStreamError(pollError);
+          }
           await this.pollLoop();
           return;
         }

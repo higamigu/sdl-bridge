@@ -108,12 +108,14 @@ export class SourceRunner {
   /** Queue a schema payload. Resolves when this generation has been handled. */
   sync(payload: SchemaPayload, options: SyncOptions = {}): Promise<SyncResult> {
     return new Promise<SyncResult>((resolve, reject) => {
+      let force = options.force ?? false;
       if (this.queue.length > 0) {
         // Intermediate updates coalesce: keep only the newest trailing job.
         const replaced = this.queue.pop()!;
+        force = Boolean(force || replaced.force);
         replaced.resolve(this.coalescedResult(replaced.payload));
       }
-      this.queue.push({ payload, force: options.force ?? false, resolve, reject });
+      this.queue.push({ payload, force, resolve, reject });
       void this.drain();
     });
   }
