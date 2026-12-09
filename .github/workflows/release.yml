@@ -143,15 +143,12 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24"
           cache: pnpm
           cache-dependency-path: packages/js/pnpm-lock.yaml
 
-      - name: Build and publish @sdl-bridge/* packages
+      - name: Build and publish @sdl-bridge/* packages (Trusted Publishing)
         working-directory: packages/js
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           pnpm install --frozen-lockfile
           pnpm build
