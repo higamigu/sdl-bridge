@@ -23,6 +23,7 @@ jobs:
       - name: Install Python package & run pytest
         working-directory: packages/python
         run: |
+          unset VIRTUAL_ENV
           uv venv
           uv pip install -e ".[dev]"
           .venv/bin/pytest -q
