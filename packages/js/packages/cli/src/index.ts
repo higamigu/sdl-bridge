@@ -20,7 +20,7 @@ import {
 } from "@sdl-bridge/core";
 import { formatReport, OUTPUT_FORMATS, type OutputFormat } from "./formatters.js";
 
-const VERSION = "0.1.1";
+const VERSION = "0.1.2";
 
 export interface CliIO {
   stdout?: (text: string) => void;
