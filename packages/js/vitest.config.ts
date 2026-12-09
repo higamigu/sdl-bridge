@@ -35,7 +35,7 @@ export default defineConfig({
     ],
   },
   test: {
-    include: ["packages/*/tests/**/*.test.ts"],
+    include: ["packages/*/tests/**/*.test.ts", "tests/**/*.test.ts"],
     testTimeout: 20_000,
     hookTimeout: 20_000,
     restoreMocks: true,

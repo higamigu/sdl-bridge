@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "polyrepo-backend-strawberry"
+version = "0.1.0"
+description = "Example polyrepo backend that serves a Strawberry schema through sdl-bridge"
+requires-python = ">=3.10"
+dependencies = [
+  "sdl-bridge[strawberry]>=0.1.0",
+  "strawberry-graphql>=0.200.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.sdl_bridge]
+# A Strawberry schema *instance*; a zero-argument factory
+# ("app.graphql.schema:create_schema") works too.
+target = "app.graphql.schema:schema"
+adapter = "auto"
+source_id = "polyrepo-backend-strawberry"
+host = "127.0.0.1"
+port = 4099
+watch_paths = ["app"]
+snapshot_path = "schema.graphql"

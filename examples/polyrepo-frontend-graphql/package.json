@@ -1,0 +1,17 @@
+{
+  "name": "polyrepo-frontend-graphql",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "sdl-bridge sync",
+    "check": "sdl-bridge check",
+    "validate": "sdl-bridge validate"
+  },
+  "devDependencies": {
+    "@sdl-bridge/cli": "^0.1.0",
+    "@sdl-bridge/core": "^0.1.0",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

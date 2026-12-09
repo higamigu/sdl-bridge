@@ -1,0 +1,25 @@
+{
+  "name": "polyrepo-frontend-ts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "sdl-bridge sync",
+    "check": "sdl-bridge check",
+    "validate": "sdl-bridge validate"
+  },
+  "dependencies": {
+    "graphql": "^16.9.0",
+    "graphql-tag": "^2.12.6"
+  },
+  "devDependencies": {
+    "@graphql-codegen/cli": "^8.0.0",
+    "@graphql-codegen/typescript": "^7.0.1",
+    "@graphql-codegen/typescript-operations": "^7.0.4",
+    "@sdl-bridge/cli": "^0.1.0",
+    "@sdl-bridge/core": "^0.1.0",
+    "@types/node": "^22.10.0",
+    "@vue/compiler-sfc": "^3.5.0",
+    "typescript": "^5.7.0"
+  }
+}

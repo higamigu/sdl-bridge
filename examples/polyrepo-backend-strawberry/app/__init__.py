@@ -1,0 +1,1 @@
+"""Example Strawberry application package."""

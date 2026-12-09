@@ -1,0 +1,5 @@
+pre-commit:
+  commands:
+    sdl-bridge:
+      glob: "**/*.{graphql,gql,json}"
+      run: npx sdl-bridge check

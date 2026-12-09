@@ -1,0 +1,6 @@
+pre-commit:
+  commands:
+    sdl-bridge:
+      # Matches every document extension supported by the offline validator.
+      glob: "**/*.{ts,tsx,js,jsx,mts,mjs,vue,graphql,gql,json}"
+      run: npx sdl-bridge check

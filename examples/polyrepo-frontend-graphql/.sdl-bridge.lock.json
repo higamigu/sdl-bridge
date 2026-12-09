@@ -1,0 +1,13 @@
+{
+  "lockfileVersion": 1,
+  "sources": {
+    "core": {
+      "sdlHash": "a10893dec2223699d24a7296f6768e2d4e6bec0a2dd5e6016a0a77969487e3fa",
+      "sdlPath": "src/graphql/core.schema.graphql",
+      "updatedAt": "2026-12-09T11:25:23.866Z",
+      "artifacts": {
+        "src/graphql/core.schema.graphql": "a10893dec2223699d24a7296f6768e2d4e6bec0a2dd5e6016a0a77969487e3fa"
+      }
+    }
+  }
+}

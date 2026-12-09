@@ -1,0 +1,4 @@
+fragment ProductCardFields on Product {
+  id
+  name
+}

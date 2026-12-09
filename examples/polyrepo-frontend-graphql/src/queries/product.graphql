@@ -1,0 +1,6 @@
+query ProductQuery($id: ID!) {
+  product(id: $id) {
+    ...ProductCardFields
+    priceCents
+  }
+}
