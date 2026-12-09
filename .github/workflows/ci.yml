@@ -28,6 +28,8 @@ jobs:
           .venv/bin/pytest -q
 
       - uses: pnpm/action-setup@v4
+        with:
+          version: "12.28.0"
 
       - uses: actions/setup-node@v4
         with:
