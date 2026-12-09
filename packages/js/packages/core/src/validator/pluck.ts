@@ -79,6 +79,8 @@ export interface PluckDocumentsOptions {
   failOnWarnings?: boolean;
   /** Explicit interpolated-expression to fragment-name fallback map. */
   fragmentAliases?: Record<string, string>;
+  /** Additional resolved file paths to exclude from document discovery. */
+  excludePaths?: readonly string[];
 }
 
 export interface PluckDocumentsResult extends PluckFileResult {
@@ -1159,6 +1161,9 @@ export async function pluckDocuments(
   }
 
   const generated = generatedOutputPaths(sourceConfig, configDir);
+  for (const excluded of options.excludePaths ?? []) {
+    generated.add(path.resolve(configDir, excluded));
+  }
   const matches = await fg(patterns, {
     cwd: configDir,
     absolute: true,

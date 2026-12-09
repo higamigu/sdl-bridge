@@ -1043,7 +1043,7 @@ function rawAnonymousOperationDiagnostics(
   const diagnostics: Diagnostic[] = [];
   const pattern = /\b(?:query|mutation|subscription)\s*[({]/g;
   for (const template of templates) {
-    const body = maskGraphQLCommentsAndStrings(template.body);
+    const body = maskInsideBraces(maskGraphQLCommentsAndStrings(template.body));
     for (const match of body.matchAll(pattern)) {
       if (match.index === undefined) {
         continue;
@@ -1178,8 +1178,18 @@ async function validateSource(
     schema = extended.schema;
   }
 
+  const excludePaths: string[] = [];
+  if (
+    validation?.clientSchema !== undefined &&
+    !validation.clientSchema.includes("\n") &&
+    !validation.clientSchema.includes("{")
+  ) {
+    excludePaths.push(path.resolve(configDir, validation.clientSchema));
+  }
+
   const plucked = await pluckDocuments(sourceName, sourceConfig, {
     configDir,
+    ...(excludePaths.length === 0 ? {} : { excludePaths }),
     ...(validation?.tagNames === undefined
       ? {}
       : { tagNames: validation.tagNames }),
