@@ -463,6 +463,80 @@ describe("sdl-bridge validate/check CLI", () => {
     ).toBe(2);
   });
 
+  it("supports --offline as a stale-policy off shorthand", async () => {
+    await write("generated/schema.graphql", SCHEMA_V1);
+    await writeLockfile({
+      core: {
+        sdlHash: hashBytes(SCHEMA_V1),
+        sdlPath: "generated/schema.graphql",
+        artifacts: {},
+      },
+    });
+    await writeConfig({
+      stalePolicy: "strict",
+      sources: {
+        core: {
+          source: { type: "file", path: "missing.graphql" },
+          documents: [],
+          outputs: { sdl: { path: "generated/schema.graphql" } },
+        },
+      },
+    });
+
+    const offline = captureIo();
+    expect(
+      await runCli(
+        ["check", "--config", configPath, "--offline", "--format", "json"],
+        offline.io,
+      ),
+    ).toBe(0);
+    const parsed = JSON.parse(offline.stdout()) as { exitCode: number };
+    expect(parsed.exitCode).toBe(0);
+
+    const explicitOff = captureIo();
+    expect(
+      await runCli(
+        [
+          "check",
+          "--config",
+          configPath,
+          "--offline",
+          "--stale-policy",
+          "off",
+          "--format",
+          "json",
+        ],
+        explicitOff.io,
+      ),
+    ).toBe(0);
+
+    const conflict = captureIo();
+    expect(
+      await runCli(
+        [
+          "check",
+          "--config",
+          configPath,
+          "--offline",
+          "--stale-policy",
+          "strict",
+          "--format",
+          "json",
+        ],
+        conflict.io,
+      ),
+    ).toBe(5);
+    const conflictReport = JSON.parse(conflict.stdout()) as {
+      exitCode: number;
+      diagnostics: Array<{ code: string; message: string }>;
+    };
+    expect(conflictReport.exitCode).toBe(5);
+    expect(conflictReport.diagnostics[0]?.code).toBe("CONFIG_ERROR");
+    expect(conflictReport.diagnostics[0]?.message).toContain(
+      "--stale-policy strict",
+    );
+  });
+
   it("returns exit 5 with a JSON report when the config is missing", async () => {
     const captured = captureIo();
     const code = await runCli(

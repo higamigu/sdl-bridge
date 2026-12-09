@@ -12,7 +12,7 @@ Dev-only GraphQL SDL synchronization and validation tool that eliminates backend
 - **Pluggable Python adapters:** Ships with `graphql_core` and optional `sdl-bridge[strawberry]` (`entry_points` under `sdl_bridge.adapters`), with subprocess-isolated extraction and core-owned canonicalization (lexicographic sort, LF normalization, SHA-256).
 - **Multi-source JS/TS consumer:** Watch 1 to N HTTP/SSE, local file, or command schema sources via `@sdl-bridge/cli` or `@sdl-bridge/unplugin` (Vite, Webpack, Rspack, Rollup).
 - **Configurable artifacts:** Atomic writes for `.graphql` snapshots, optional `@graphql-codegen/cli` TypeScript outputs, and custom command hooks tracked in `.sdl-bridge.lock.json`.
-- **Offline-first pre-commit & CI guardrails:** Always-on offline GraphQL operation validation (`.graphql`, `.gql`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mts`, `.mjs`, `.vue`), local artifact tamper checks, and configurable staleness policies (`off`, `warn`, `if-reachable`, `strict`) with `ciSource` fallback.
+- **Offline-first pre-commit & CI guardrails:** Always-on offline GraphQL operation validation (`.graphql`, `.gql`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mts`, `.mjs`, `.vue`), local artifact tamper checks, explicit `--offline` mode for committed-SDL snapshots, and configurable staleness policies (`off`, `warn`, `if-reachable`, `strict`) with `ciSource` fallback.
 
 ---
 
@@ -116,23 +116,68 @@ export default defineConfig({
 
 ## Pre-Commit & CI
 
-### Frontend Pre-Commit (`lefthook.yml`)
+### Pre-Commit vs CI Decision Table
 
-Validates all GraphQL operations offline against committed `.graphql` snapshots, verifies no generated artifacts were hand-edited, and checks for drift if the local backend is running:
+| Workflow | Command | Backend contact | What it verifies | What it does not catch |
+|---|---|---|---|---|
+| Offline pre-commit | `npx sdl-bridge check --offline` or `npx sdl-bridge check --offline --artifacts` | None | Operations against the committed SDL, tracked-artifact tamper parity, and (with `--artifacts`) codegen freshness generated in memory | Backend-only schema changes |
+| Local dev pre-commit | `npx sdl-bridge check` | Only when the configured source is reachable | Everything offline mode does; under the default `if-reachable` policy, live drift when the local backend is running | Drift when the backend is not running (the check passes offline) |
+| Pre-push / CI drift guard | `npx sdl-bridge check --ci --stale-policy strict --artifacts --format github` | Yes: `ciSource`, or the primary source when no `ciSource` is configured | Everything above plus a strict lockfile hash match and source health (`status: "ready"`) | Nothing relevant: drift, unhealthy sources, and stale codegen all fail the job |
+
+`--offline` is an explicit shorthand for `--stale-policy off`. Combining it with
+a conflicting `--stale-policy` value (anything other than `off`) is a
+configuration error and exits with code `5`.
+
+### Offline Pre-Commit (`lefthook.yml`)
 
 ```yaml
 pre-commit:
   commands:
     sdl-bridge:
       glob: "**/*.{ts,tsx,js,jsx,mts,mjs,vue,graphql,gql,json}"
-      run: npx sdl-bridge check
+      run: npx sdl-bridge check --offline
 ```
+
+This hook never contacts the backend. It validates operations against committed
+`.graphql` snapshots and verifies generated artifacts were not hand-edited, so
+it does **not** catch backend-only schema changes. Add `--artifacts` to also
+regenerate codegen output in memory and fail when the working tree or lockfile
+is stale.
+
+If every developer runs the backend locally, use `npx sdl-bridge check` instead:
+the default `if-reachable` policy compares live hashes when the backend is up and
+quietly passes when it is down.
 
 ### Frontend CI (Strict Parity)
 
+Configure `ciSource` in `sdl-bridge.config.ts` so CI reads a published snapshot
+rather than a developer machine:
+
+```ts
+ciSource: {
+  type: "http",
+  url: process.env.CORE_SDL_URL ?? "https://artifacts.internal/core/schema.graphql",
+},
+```
+
 ```yaml
 - name: Verify GraphQL operations & schema parity
-  run: npx sdl-bridge check --ci --stale-policy strict --format github
+  run: npx sdl-bridge check --ci --stale-policy strict --artifacts --format github
+```
+
+Under `strict`, an unreachable source, a non-`ready` health status, a missing
+lockfile entry, or a hash mismatch fails the job (exit `2` or `4`). `--artifacts`
+regenerates codegen outputs in memory and reports `STALE_ARTIFACT` (exit `3`)
+when they no longer match the working tree or lockfile.
+
+### Mixed-OS Checkouts (`.gitattributes`)
+
+`check` hashes committed artifacts, and CRLF conversion can otherwise look like
+tampering. Keep line endings stable across operating systems:
+
+```gitattributes
+*.graphql text eol=lf
+*.ts text eol=lf
 ```
 
 ### Exit Codes (`@sdl-bridge/cli check`)
@@ -142,9 +187,51 @@ pre-commit:
 | `0` | All enabled checks passed |
 | `1` | Invalid GraphQL operation(s), syntax errors, or duplicate operation/fragment names |
 | `2` | Stale schema detected (active source hash differs from `.sdl-bridge.lock.json`) |
-| `3` | Local artifact tampering or missing tracked artifact |
+| `3` | Local artifact tampering, a missing tracked artifact, or stale codegen output |
 | `4` | Source unreachable or unhealthy under `strict` stale policy |
-| `5` | Configuration error, missing/invalid local SDL, or runtime error |
+| `5` | Configuration error (including `--offline`/`--stale-policy` conflicts), missing/invalid local SDL, or runtime error |
+
+---
+
+## Validation Configuration (v0.2.0)
+
+`validation` is a top-level config block shared by `validate`, `check`, and
+`sync`:
+
+```ts
+export default defineConfig({
+  validation: {
+    rules: {
+      noUnusedFragments: "warn",
+      loneAnonymousOperation: "error",
+      uniqueOperationNames: "error",
+    },
+    requireNamedOperations: false,
+    clientDirectives: ["client"],
+    clientSchema: "./src/graphql/client-schema.graphql",
+    fragmentAliases: {
+      "userFragments.basicFields": "userBasicFields",
+    },
+  },
+  sources: {
+    // ...
+  },
+});
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `rules.noUnusedFragments` | `"warn"` | `off`, `warn`, or `error` for fragments no operation references. |
+| `rules.loneAnonymousOperation` | `"error"` | Rejects an anonymous operation that shares a document with other operations. Each tagged template is still validated as its own document. |
+| `rules.uniqueOperationNames` | `"error"` | Rejects duplicate operation names across all inspected documents. |
+| `requireNamedOperations` | `false` | When `true`, every operation must have a name. Enable this when codegen requires named operations everywhere. |
+| `clientDirectives` | `["client"]` | Field directives whose selections are client-only; those subtrees are skipped during server validation. |
+| `clientSchema` | unset | Inline SDL or a config-relative `.graphql` path declaring client-only fields so `@client` selections do not fail validation. |
+| `fragmentAliases` | `{}` | Explicit interpolation-expression → fragment-name fallback when static analysis cannot resolve a spread (for example a fragment object imported from another module). Object-property fragment maps are resolved automatically. |
+
+`sync` also records an `inputsHash` over documents and codegen configuration, so
+editing an operation regenerates codegen output even when the backend SDL hash is
+unchanged. Use `check --artifacts` to verify that freshness without writing files.
 
 ---
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import graphql
 import pytest
 from graphql import GraphQLSchema, build_schema
@@ -12,6 +14,11 @@ from sdl_bridge.errors import (
     AdapterNotFoundError,
     AdapterUnavailableError,
     UnsupportedSchemaError,
+)
+from sdl_bridge.worker import execute_worker
+
+EXAMPLE_BACKEND = (
+    Path(__file__).resolve().parents[3] / "examples" / "polyrepo-backend-strawberry"
 )
 
 
@@ -77,6 +84,22 @@ def test_strawberry_adapter_falls_back_to_build_schema(
 
     result = adapter.to_graphql_schema(FakeStrawberrySchema())
     assert "fallback: String" in graphql.print_schema(result.schema)
+
+
+def test_strawberry_merge_types_example_exports_every_mutation() -> None:
+    pytest.importorskip("strawberry")
+
+    result = execute_worker(
+        "app.graphql.combined:combined_schema",
+        pythonpath=[str(EXAMPLE_BACKEND)],
+    )
+
+    assert result.ok is True, result.error
+    assert result.adapter == "strawberry"
+    assert result.sdl is not None
+    assert "login(email: String!, password: String!): String!" in result.sdl
+    assert "registerUser(email: String!): Boolean!" in result.sdl
+    assert result.sdl.count("type CombinedMutation") == 1
 
 
 def test_registry_load_target_supports_modules_and_zero_arg_factories(project) -> None:

@@ -183,6 +183,8 @@ export interface CheckCommandOptions extends ValidateCommandOptions {
   stalePolicy?: string;
   tamperCheck?: boolean;
   artifacts?: boolean;
+  /** Explicit shorthand for `--stale-policy off`. */
+  offline?: boolean;
 }
 
 function writeFormattedReport(
@@ -232,6 +234,21 @@ export async function runCheckCommand(
   io: CliIO = {},
 ): Promise<number> {
   const format = resolveFormat(options.format);
+  if (
+    options.offline === true &&
+    options.stalePolicy !== undefined &&
+    options.stalePolicy !== "off"
+  ) {
+    const report = failureReport(
+      `--offline is shorthand for --stale-policy off and cannot be combined ` +
+        `with --stale-policy ${options.stalePolicy}.`,
+      { code: "CONFIG_ERROR" },
+    );
+    writeFormattedReport(report, format, io);
+    return report.exitCode;
+  }
+  const stalePolicy = options.offline === true ? "off" : options.stalePolicy;
+
   let loaded: LoadedConfig;
   try {
     loaded = await loadConfig({
@@ -253,9 +270,9 @@ export async function runCheckCommand(
       configPath: loaded.configPath,
       configDir: loaded.configDir,
       ci: options.ci ?? false,
-      ...(options.stalePolicy === undefined
+      ...(stalePolicy === undefined
         ? {}
-        : { stalePolicy: options.stalePolicy as StalePolicy }),
+        : { stalePolicy: stalePolicy as StalePolicy }),
       ...(options.tamperCheck === false ? { tamperCheck: false } : {}),
       ...(options.artifacts === true ? { artifacts: true } : {}),
       ...(options.source === undefined || options.source.length === 0
@@ -333,6 +350,10 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
         "if-reachable",
         "strict",
       ]),
+    )
+    .option(
+      "--offline",
+      "skip the live source probe (shorthand for --stale-policy off)",
     )
     .option("--no-tamper-check", "skip verification of tracked artifacts")
     .option(
