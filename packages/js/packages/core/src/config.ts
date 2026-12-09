@@ -64,9 +64,26 @@ export interface SourceConfig {
   stalePolicy?: StalePolicy;
 }
 
+export type ValidationRulePolicy = "off" | "warn" | "error";
+
+export interface ValidationRulesConfig {
+  noUnusedFragments?: ValidationRulePolicy;
+  loneAnonymousOperation?: ValidationRulePolicy;
+  uniqueOperationNames?: ValidationRulePolicy;
+}
+
 export interface ValidationConfig {
   tagNames?: string[];
   failOnWarnings?: boolean;
+  /** Explicit interpolation expression -> fragment name fallback map. */
+  fragmentAliases?: Record<string, string>;
+  /** Reject anonymous operations instead of validating each document. */
+  requireNamedOperations?: boolean;
+  /** Directive names that annotate client-only selections. Default: ["client"]. */
+  clientDirectives?: string[];
+  /** Inline SDL or a config-relative `.graphql` path for client-only fields. */
+  clientSchema?: string;
+  rules?: ValidationRulesConfig;
 }
 
 export interface SdlBridgeConfig {
@@ -200,6 +217,63 @@ function validateStringArray(
   }
   if (value.some((item) => item.length === 0)) {
     configError(configPath, location, "must not contain empty strings");
+  }
+}
+
+function validateStringRecord(
+  value: unknown,
+  configPath: string,
+  location: string,
+): asserts value is Record<string, string> | undefined {
+  if (value === undefined) {
+    return;
+  }
+  if (!isRecord(value)) {
+    configError(configPath, location, "must be an object of string values");
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (key.length === 0) {
+      configError(configPath, location, "must not contain empty keys");
+    }
+    if (typeof entry !== "string" || entry.length === 0) {
+      configError(configPath, `${location}.${key}`, "must be a non-empty string");
+    }
+  }
+}
+
+const VALIDATION_RULE_POLICIES: readonly ValidationRulePolicy[] = [
+  "off",
+  "warn",
+  "error",
+];
+
+function validateValidationRules(
+  value: unknown,
+  configPath: string,
+  location: string,
+): void {
+  if (value === undefined) {
+    return;
+  }
+  if (!isRecord(value)) {
+    configError(configPath, location, "must be an object");
+  }
+  for (const rule of [
+    "noUnusedFragments",
+    "loneAnonymousOperation",
+    "uniqueOperationNames",
+  ] as const) {
+    const policy = value[rule];
+    if (
+      policy !== undefined &&
+      !VALIDATION_RULE_POLICIES.includes(policy as ValidationRulePolicy)
+    ) {
+      configError(
+        configPath,
+        `${location}.${rule}`,
+        `must be one of ${VALIDATION_RULE_POLICIES.map((entry) => JSON.stringify(entry)).join(", ")}`,
+      );
+    }
   }
 }
 
@@ -401,6 +475,43 @@ export function validateConfig(
     ) {
       configError(configPath, "validation.failOnWarnings", "must be a boolean");
     }
+    if (
+      value.validation.requireNamedOperations !== undefined &&
+      typeof value.validation.requireNamedOperations !== "boolean"
+    ) {
+      configError(
+        configPath,
+        "validation.requireNamedOperations",
+        "must be a boolean",
+      );
+    }
+    validateStringRecord(
+      value.validation.fragmentAliases,
+      configPath,
+      "validation.fragmentAliases",
+    );
+    validateStringArray(
+      value.validation.clientDirectives,
+      configPath,
+      "validation.clientDirectives",
+      { allowEmpty: true },
+    );
+    if (
+      value.validation.clientSchema !== undefined &&
+      (typeof value.validation.clientSchema !== "string" ||
+        value.validation.clientSchema.length === 0)
+    ) {
+      configError(
+        configPath,
+        "validation.clientSchema",
+        "must be a non-empty string",
+      );
+    }
+    validateValidationRules(
+      value.validation.rules,
+      configPath,
+      "validation.rules",
+    );
   }
 
   if (!isRecord(value.sources)) {

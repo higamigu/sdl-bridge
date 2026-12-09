@@ -12,7 +12,11 @@ import { createTempDir, removeTempDir } from "../../../test-utils/helpers.js";
 async function pluck(
   filePath: string,
   code: string,
-  options: { tagNames?: string[]; failOnWarnings?: boolean } = {},
+  options: {
+    tagNames?: string[];
+    failOnWarnings?: boolean;
+    fragmentAliases?: Record<string, string>;
+  } = {},
 ): Promise<PluckFileResult> {
   return pluckFile(filePath, code, {
     configDir: path.dirname(filePath),
@@ -20,6 +24,9 @@ async function pluck(
     ...(options.failOnWarnings === undefined
       ? {}
       : { failOnWarnings: options.failOnWarnings }),
+    ...(options.fragmentAliases === undefined
+      ? {}
+      : { fragmentAliases: options.fragmentAliases }),
   });
 }
 
@@ -203,6 +210,221 @@ describe("validator/pluck", () => {
     expect(result.diagnostics).toEqual([]);
     expect(result.templates.some((template) => template.dynamic)).toBe(false);
     expect(result.templates[0]?.body).toMatch(/\.\.\.\s+InlineFields/);
+  });
+
+  it("resolves object-literal fragment compositions without dynamic diagnostics", async () => {
+    const code = [
+      "import { gql } from 'graphql-tag';",
+      "",
+      "const fragments = {",
+      "  basic: gql`fragment userBasicFields on User { id name }`,",
+      "  secondary: gql`fragment userSecondaryFields on User { name }`,",
+      "};",
+      "",
+      "const query = gql`",
+      "  query WithObjectFragment {",
+      '    user(id: "1") {',
+      "      ...userBasicFields",
+      "    }",
+      "  }",
+      "  ${fragments.basic}",
+      "`;",
+      "",
+    ].join("\n");
+
+    const result = await pluck(path.join(directory, "fragments.ts"), code);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.templates).toHaveLength(3);
+    expect(result.templates.every((template) => !template.dynamic)).toBe(true);
+    const query = result.templates.find((template) =>
+      template.body.includes("WithObjectFragment"),
+    );
+    expect(query?.body).not.toContain("${fragments.basic}");
+  });
+
+  it("keeps the fragment name when an object property completes a spread", async () => {
+    const code = [
+      "const fragments = {",
+      "  basic: gql`fragment userBasicFields on User { id name }`,",
+      "};",
+      "",
+      "const query = gql`",
+      "  query WithObjectSpread {",
+      '    user(id: "1") { ...${fragments.basic} }',
+      "  }",
+      "`;",
+      "",
+    ].join("\n");
+
+    const result = await pluck(path.join(directory, "spread.ts"), code);
+    expect(result.diagnostics).toEqual([]);
+    const query = result.templates.find((template) =>
+      template.body.includes("WithObjectSpread"),
+    );
+    expect(query?.dynamic).toBe(false);
+    expect(query?.body).toMatch(/\.\.\.\s+userBasicFields/);
+    expect(query?.body).not.toContain("${");
+  });
+
+  it("places a fragment name when a spread interpolation spans lines", async () => {
+    const code = [
+      "const fragments = {",
+      "  basic: gql`fragment userBasicFields on User { id name }`,",
+      "};",
+      "",
+      "const query = gql`",
+      "  query WithMultilineSpread {",
+      '    user(id: "1") { ...${',
+      "      fragments.basic",
+      "    } }",
+      "  }",
+      "`;",
+      "",
+    ].join("\n");
+
+    const result = await pluck(path.join(directory, "multiline.ts"), code);
+    expect(result.diagnostics).toEqual([]);
+    const query = result.templates.find((template) =>
+      template.body.includes("WithMultilineSpread"),
+    );
+    expect(query?.dynamic).toBe(false);
+    expect(query?.body).toMatch(/\.\.\.\s+userBasicFields/);
+    expect(query?.body).not.toContain("${");
+  });
+
+  it("resolves identifier fragment compositions without dynamic diagnostics", async () => {
+    const code = [
+      "const userFields = gql`fragment UserFields on User { id name }`;",
+      "",
+      "const query = gql`",
+      "  query WithIdentifierSpread {",
+      '    user(id: "1") { ...${userFields} }',
+      "  }",
+      "`;",
+      "",
+    ].join("\n");
+
+    const result = await pluck(path.join(directory, "identifier.ts"), code);
+    expect(result.diagnostics).toEqual([]);
+    const query = result.templates.find((template) =>
+      template.body.includes("WithIdentifierSpread"),
+    );
+    expect(query?.dynamic).toBe(false);
+    expect(query?.body).toMatch(/\.\.\.\s+UserFields/);
+  });
+
+  it("uses validation.fragmentAliases as an explicit fallback", async () => {
+    const code = [
+      "const query = gql`",
+      "  query WithAlias {",
+      '    user(id: "1") { ...${fragments.basic} }',
+      "  }",
+      "`;",
+      "",
+    ].join("\n");
+
+    const result = await pluck(path.join(directory, "alias.ts"), code, {
+      fragmentAliases: { "fragments.basic": "userBasicFields" },
+    });
+    expect(result.diagnostics).toEqual([]);
+    const query = result.templates[0];
+    expect(query?.dynamic).toBe(false);
+    expect(query?.body).toMatch(/\.\.\.\s+userBasicFields/);
+  });
+
+  it("resolves fragments imported from another discovered file", async () => {
+    const sourceDir = path.join(directory, "src");
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(
+      path.join(sourceDir, "fragments.ts"),
+      [
+        "import { gql } from 'graphql-tag';",
+        "",
+        "export const userFields = gql`fragment UserFields on User { id }`;",
+        "export const fragments = {",
+        "  basic: gql`fragment BasicFields on User { name }`,",
+        "};",
+        "",
+      ].join("\n"),
+    );
+    await fs.writeFile(
+      path.join(sourceDir, "query.ts"),
+      [
+        "import { gql } from 'graphql-tag';",
+        "import { userFields, fragments } from './fragments';",
+        "",
+        "const query = gql`",
+        "  query CrossFile {",
+        '    user(id: "1") { ...${userFields} ...${fragments.basic} }',
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const result = await pluckDocuments(
+      "core",
+      {
+        source: { type: "file", path: "schema.graphql" },
+        documents: ["src/**/*.ts"],
+        outputs: { custom: { command: "true" } },
+      },
+      { configDir: directory },
+    );
+
+    expect(result.diagnostics).toEqual([]);
+    const query = result.templates.find((template) =>
+      template.body.includes("CrossFile"),
+    );
+    expect(query?.dynamic).toBe(false);
+    expect(query?.body).toMatch(/\.\.\.\s+UserFields/);
+    expect(query?.body).toMatch(/\.\.\.\s+BasicFields/);
+    expect(query?.body).not.toContain("${");
+  });
+
+  it("resolves fragments imported through a namespace", async () => {
+    const sourceDir = path.join(directory, "src");
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(
+      path.join(sourceDir, "fragments.ts"),
+      [
+        "import { gql } from 'graphql-tag';",
+        "",
+        "export const basicFields = gql`fragment BasicFields on User { id }`;",
+        "",
+      ].join("\n"),
+    );
+    await fs.writeFile(
+      path.join(sourceDir, "query.ts"),
+      [
+        "import { gql } from 'graphql-tag';",
+        "import * as fragments from './fragments';",
+        "",
+        "const query = gql`",
+        "  query NamespaceSpread {",
+        '    user(id: "1") { ...${fragments.basicFields} }',
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const result = await pluckDocuments(
+      "core",
+      {
+        source: { type: "file", path: "schema.graphql" },
+        documents: ["src/**/*.ts"],
+        outputs: { custom: { command: "true" } },
+      },
+      { configDir: directory },
+    );
+
+    expect(result.diagnostics).toEqual([]);
+    const query = result.templates.find((template) =>
+      template.body.includes("NamespaceSpread"),
+    );
+    expect(query?.dynamic).toBe(false);
+    expect(query?.body).toMatch(/\.\.\.\s+BasicFields/);
   });
 
   it("discovers documents and ignores dependencies, dist, and generated outputs", async () => {

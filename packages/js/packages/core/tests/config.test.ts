@@ -172,4 +172,68 @@ describe("config", () => {
     };
     expect(() => validateConfig(badCodegen)).toThrow(/configFile or generates/);
   });
+
+  it("validates validation settings", () => {
+    expect(() =>
+      validateConfig({
+        ...validConfig(),
+        validation: {
+          tagNames: ["gql", "graphql"],
+          failOnWarnings: true,
+          fragmentAliases: { "fragments.basic": "userBasicFields" },
+          requireNamedOperations: true,
+          clientDirectives: ["client", "clientOnly"],
+          clientSchema: "type Query { mockProducts: [String!]! }",
+          rules: {
+            noUnusedFragments: "warn",
+            loneAnonymousOperation: "off",
+            uniqueOperationNames: "error",
+          },
+        },
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      validateConfig({
+        ...validConfig(),
+        validation: { fragmentAliases: "nope" },
+      }),
+    ).toThrow(/fragmentAliases/);
+    expect(() =>
+      validateConfig({
+        ...validConfig(),
+        validation: { fragmentAliases: { basic: 42 } },
+      }),
+    ).toThrow(/fragmentAliases/);
+    expect(() =>
+      validateConfig({
+        ...validConfig(),
+        validation: { requireNamedOperations: "yes" },
+      }),
+    ).toThrow(/requireNamedOperations/);
+    expect(() =>
+      validateConfig({
+        ...validConfig(),
+        validation: { clientDirectives: ["client", 42] },
+      }),
+    ).toThrow(/clientDirectives/);
+    expect(() =>
+      validateConfig({
+        ...validConfig(),
+        validation: { clientSchema: "" },
+      }),
+    ).toThrow(/clientSchema/);
+    expect(() =>
+      validateConfig({
+        ...validConfig(),
+        validation: { rules: { noUnusedFragments: "sometimes" } },
+      }),
+    ).toThrow(/noUnusedFragments/);
+    expect(() =>
+      validateConfig({
+        ...validConfig(),
+        validation: { rules: "off" },
+      }),
+    ).toThrow(/validation.rules/);
+  });
 });

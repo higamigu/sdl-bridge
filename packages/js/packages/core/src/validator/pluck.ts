@@ -1,5 +1,10 @@
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
+import {
+  parse as parseBabelSource,
+  type ParserOptions,
+  type ParserPlugin,
+} from "@babel/parser";
 import { gqlPluckFromCodeString } from "@graphql-tools/graphql-tag-pluck";
 import fg from "fast-glob";
 import type { SourceConfig } from "../config.js";
@@ -57,6 +62,8 @@ export interface PluckFileOptions {
   configDir: string;
   tagNames?: readonly string[];
   failOnWarnings?: boolean;
+  /** Explicit interpolated-expression to fragment-name fallback map. */
+  fragmentAliases?: Record<string, string>;
   /** Override the display path (defaults to a config-relative POSIX path). */
   displayFile?: string;
 }
@@ -70,6 +77,8 @@ export interface PluckDocumentsOptions {
   configDir: string;
   tagNames?: readonly string[];
   failOnWarnings?: boolean;
+  /** Explicit interpolated-expression to fragment-name fallback map. */
+  fragmentAliases?: Record<string, string>;
 }
 
 export interface PluckDocumentsResult extends PluckFileResult {
@@ -176,6 +185,599 @@ function blankPreservingNewlines(value: string): string {
   return value.replace(/[^\r\n]/g, " ");
 }
 
+/**
+ * Insert a fragment name into an already-blanked interpolation while keeping
+ * its exact length when possible. GraphQL ignores whitespace, so a name may be
+ * placed on a later line when the interpolation spans multiple lines.
+ */
+function placeFragmentNameInBlank(blanked: string, fragmentName: string): string {
+  let lineStart = 0;
+  for (;;) {
+    const relativeNewline = blanked.slice(lineStart).search(/[\r\n]/);
+    const lineEnd = relativeNewline === -1 ? blanked.length : lineStart + relativeNewline;
+    const lineLength = lineEnd - lineStart;
+    if (lineLength >= fragmentName.length) {
+      const prefix =
+        lineStart === 0 && lineLength >= fragmentName.length + 1 ? " " : "";
+      return (
+        blanked.slice(0, lineStart) +
+        prefix +
+        fragmentName +
+        blanked.slice(lineStart + prefix.length + fragmentName.length)
+      );
+    }
+    if (relativeNewline === -1) {
+      return fragmentName;
+    }
+    lineStart =
+      lineEnd +
+      (blanked[lineEnd] === "\r" && blanked[lineEnd + 1] === "\n" ? 2 : 1);
+    if (lineStart >= blanked.length) {
+      return fragmentName;
+    }
+  }
+}
+
+interface AstRecord {
+  type?: unknown;
+  [key: string]: unknown;
+}
+
+interface ImportRef {
+  source: string;
+  /** Imported binding name, or `null` for `import * as name`. */
+  imported: string | null;
+}
+
+interface FileSymbols {
+  /** Local identifier -> fragment name. */
+  fragments: Map<string, string>;
+  /** Local object identifier -> property name -> fragment name. */
+  objects: Map<string, Map<string, string>>;
+  /** Local identifier aliases (`const copy = original`). */
+  aliases: Map<string, string>;
+  imports: Map<string, ImportRef>;
+  /** Exported name -> local identifier name. */
+  exports: Map<string, string>;
+  /** Object literal properties whose value is another identifier. */
+  pendingObjectValues: Array<{
+    objectName: string;
+    propertyName: string;
+    identifier: string;
+  }>;
+}
+
+interface FragmentSymbols {
+  fragments: ReadonlyMap<string, string>;
+  objects: ReadonlyMap<string, ReadonlyMap<string, string>>;
+  aliases: ReadonlyMap<string, string>;
+}
+
+const SKIPPED_AST_KEYS = new Set([
+  "type",
+  "loc",
+  "start",
+  "end",
+  "range",
+  "comments",
+  "leadingComments",
+  "trailingComments",
+  "innerComments",
+  "tokens",
+  "extra",
+]);
+
+const WRAPPER_EXPRESSION_TYPES = new Set([
+  "ParenthesizedExpression",
+  "TSAsExpression",
+  "TSSatisfiesExpression",
+  "TSTypeAssertion",
+  "TSNonNullExpression",
+]);
+
+const MODULE_EXTENSIONS = [
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".vue",
+] as const;
+
+function isAstRecord(value: unknown): value is AstRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function forEachAstNode(value: unknown, visit: (node: AstRecord) => void): void {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      forEachAstNode(item, visit);
+    }
+    return;
+  }
+  if (!isAstRecord(value)) {
+    return;
+  }
+  if (typeof value.type === "string") {
+    visit(value);
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (SKIPPED_AST_KEYS.has(key)) {
+      continue;
+    }
+    forEachAstNode(child, visit);
+  }
+}
+
+function unwrapExpression(value: unknown): unknown {
+  let current = value;
+  while (
+    isAstRecord(current) &&
+    typeof current.type === "string" &&
+    WRAPPER_EXPRESSION_TYPES.has(current.type)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function readNodeName(value: unknown): string | null {
+  if (!isAstRecord(value)) {
+    return null;
+  }
+  if (value.type === "Identifier" && typeof value.name === "string") {
+    return value.name;
+  }
+  if (value.type === "StringLiteral" && typeof value.value === "string") {
+    return value.value;
+  }
+  return null;
+}
+
+function templateLiteralText(node: AstRecord): string {
+  const quasis = node.quasis;
+  if (!Array.isArray(quasis)) {
+    return "";
+  }
+  const parts: string[] = [];
+  for (const quasi of quasis) {
+    if (!isAstRecord(quasi) || !isAstRecord(quasi.value)) {
+      continue;
+    }
+    if (typeof quasi.value.raw === "string") {
+      parts.push(quasi.value.raw);
+    }
+  }
+  return parts.join(" ");
+}
+
+function fragmentNameFromTemplate(node: AstRecord): string | null {
+  const text = templateLiteralText(node);
+  return /\bfragment\s+([_A-Za-z][_0-9A-Za-z]*)/.exec(text)?.[1] ?? null;
+}
+
+function taggedTemplateTagName(node: AstRecord): string | null {
+  const tag = node.tag;
+  if (!isAstRecord(tag)) {
+    return null;
+  }
+  return tag.type === "Identifier" && typeof tag.name === "string"
+    ? tag.name
+    : null;
+}
+
+function createFileSymbols(): FileSymbols {
+  return {
+    fragments: new Map(),
+    objects: new Map(),
+    aliases: new Map(),
+    imports: new Map(),
+    exports: new Map(),
+    pendingObjectValues: [],
+  };
+}
+
+function babelParserOptions(parsePath: string): ParserOptions {
+  const extension = path.extname(parsePath).toLowerCase();
+  const isTypeScript = [".ts", ".tsx", ".mts", ".cts"].includes(extension);
+  const isJsx = [".jsx", ".tsx"].includes(extension);
+  const plugins: ParserPlugin[] = [
+    "decorators-legacy",
+    "classProperties",
+    "classPrivateProperties",
+    "classPrivateMethods",
+    "dynamicImport",
+    "importMeta",
+    "importAttributes",
+    "explicitResourceManagement",
+    "topLevelAwait",
+  ];
+  if (isTypeScript) {
+    plugins.push("typescript");
+  }
+  if (isJsx) {
+    plugins.push("jsx");
+  }
+  return {
+    sourceType: "unambiguous",
+    plugins,
+    errorRecovery: true,
+    allowReturnOutsideFunction: true,
+    allowAwaitOutsideFunction: true,
+    attachComment: false,
+  };
+}
+
+function collectObjectProperties(
+  node: AstRecord,
+  objectName: string,
+  symbols: FileSymbols,
+  tagNames: ReadonlySet<string>,
+): void {
+  const properties = node.properties;
+  if (!Array.isArray(properties)) {
+    return;
+  }
+  const map = new Map<string, string>();
+  for (const property of properties) {
+    if (!isAstRecord(property) || property.type !== "ObjectProperty") {
+      continue;
+    }
+    const propertyName = readNodeName(property.key);
+    if (propertyName === null) {
+      continue;
+    }
+    const value = unwrapExpression(property.value);
+    if (!isAstRecord(value)) {
+      continue;
+    }
+    if (value.type === "TaggedTemplateExpression") {
+      const tagName = taggedTemplateTagName(value);
+      if (tagName !== null && tagNames.has(tagName) && isAstRecord(value.quasi)) {
+        const fragmentName = fragmentNameFromTemplate(value.quasi);
+        if (fragmentName !== null) {
+          map.set(propertyName, fragmentName);
+        }
+      }
+      continue;
+    }
+    if (value.type === "Identifier" && typeof value.name === "string") {
+      symbols.pendingObjectValues.push({
+        objectName,
+        propertyName,
+        identifier: value.name,
+      });
+    }
+  }
+  if (map.size > 0) {
+    symbols.objects.set(objectName, map);
+  }
+}
+
+function collectVariableDeclaration(
+  node: AstRecord,
+  symbols: FileSymbols,
+  tagNames: ReadonlySet<string>,
+): void {
+  const declarations = node.declarations;
+  if (!Array.isArray(declarations)) {
+    return;
+  }
+  for (const declarator of declarations) {
+    if (!isAstRecord(declarator)) {
+      continue;
+    }
+    const id = declarator.id;
+    if (
+      !isAstRecord(id) ||
+      id.type !== "Identifier" ||
+      typeof id.name !== "string"
+    ) {
+      continue;
+    }
+    const init = unwrapExpression(declarator.init);
+    if (!isAstRecord(init)) {
+      continue;
+    }
+    if (init.type === "TaggedTemplateExpression") {
+      const tagName = taggedTemplateTagName(init);
+      if (tagName !== null && tagNames.has(tagName) && isAstRecord(init.quasi)) {
+        const fragmentName = fragmentNameFromTemplate(init.quasi);
+        if (fragmentName !== null) {
+          symbols.fragments.set(id.name, fragmentName);
+        }
+      }
+      continue;
+    }
+    if (init.type === "ObjectExpression") {
+      collectObjectProperties(init, id.name, symbols, tagNames);
+      continue;
+    }
+    if (init.type === "Identifier" && typeof init.name === "string") {
+      symbols.aliases.set(id.name, init.name);
+    }
+  }
+}
+
+function collectImportDeclaration(node: AstRecord, symbols: FileSymbols): void {
+  const source = readNodeName(node.source);
+  if (source === null) {
+    return;
+  }
+  const specifiers = node.specifiers;
+  if (!Array.isArray(specifiers)) {
+    return;
+  }
+  for (const specifier of specifiers) {
+    if (!isAstRecord(specifier) || !isAstRecord(specifier.local)) {
+      continue;
+    }
+    const local = readNodeName(specifier.local);
+    if (local === null) {
+      continue;
+    }
+    if (specifier.type === "ImportNamespaceSpecifier") {
+      symbols.imports.set(local, { source, imported: null });
+      continue;
+    }
+    if (specifier.type === "ImportDefaultSpecifier") {
+      symbols.imports.set(local, { source, imported: "default" });
+      continue;
+    }
+    if (specifier.type === "ImportSpecifier") {
+      const imported = readNodeName(specifier.imported);
+      if (imported !== null) {
+        symbols.imports.set(local, { source, imported });
+      }
+    }
+  }
+}
+
+function collectExportDeclaration(node: AstRecord, symbols: FileSymbols): void {
+  const declaration = node.declaration;
+  if (isAstRecord(declaration) && declaration.type === "VariableDeclaration") {
+    const declarations = declaration.declarations;
+    if (Array.isArray(declarations)) {
+      for (const declarator of declarations) {
+        if (!isAstRecord(declarator) || !isAstRecord(declarator.id)) {
+          continue;
+        }
+        const name = readNodeName(declarator.id);
+        if (name !== null) {
+          symbols.exports.set(name, name);
+        }
+      }
+    }
+  }
+  const specifiers = node.specifiers;
+  if (!Array.isArray(specifiers)) {
+    return;
+  }
+  for (const specifier of specifiers) {
+    if (!isAstRecord(specifier) || specifier.type !== "ExportSpecifier") {
+      continue;
+    }
+    const local = readNodeName(specifier.local);
+    const exported = readNodeName(specifier.exported);
+    if (local !== null && exported !== null) {
+      symbols.exports.set(exported, local);
+    }
+  }
+}
+
+function resolveIdentifierAliases(symbols: FileSymbols): void {
+  const resolve = (name: string, seen: Set<string>): string | null => {
+    const direct = symbols.fragments.get(name);
+    if (direct !== undefined) {
+      return direct;
+    }
+    const target = symbols.aliases.get(name);
+    if (target === undefined || seen.has(target)) {
+      return null;
+    }
+    seen.add(target);
+    return resolve(target, seen);
+  };
+
+  for (const name of [...symbols.aliases.keys()]) {
+    const fragmentName = resolve(name, new Set([name]));
+    if (fragmentName !== null) {
+      symbols.fragments.set(name, fragmentName);
+    }
+  }
+  for (const pending of symbols.pendingObjectValues) {
+    const fragmentName = symbols.fragments.get(pending.identifier);
+    if (fragmentName === undefined) {
+      continue;
+    }
+    const object = symbols.objects.get(pending.objectName);
+    if (object !== undefined) {
+      object.set(pending.propertyName, fragmentName);
+    } else {
+      symbols.objects.set(
+        pending.objectName,
+        new Map([[pending.propertyName, fragmentName]]),
+      );
+    }
+  }
+}
+
+function extractFileSymbols(
+  code: string,
+  parsePath: string,
+  tagNames: readonly string[],
+): FileSymbols {
+  const symbols = createFileSymbols();
+  const tagSet = new Set(tagNames);
+  let ast: unknown;
+  try {
+    ast = parseBabelSource(code, babelParserOptions(parsePath));
+  } catch {
+    return symbols;
+  }
+  forEachAstNode(ast, (node) => {
+    switch (node.type) {
+      case "ImportDeclaration":
+        collectImportDeclaration(node, symbols);
+        break;
+      case "ExportNamedDeclaration":
+        collectExportDeclaration(node, symbols);
+        break;
+      case "VariableDeclaration":
+        collectVariableDeclaration(node, symbols, tagSet);
+        break;
+      default:
+        break;
+    }
+  });
+  resolveIdentifierAliases(symbols);
+  return symbols;
+}
+
+function buildFileSymbols(
+  file: string,
+  code: string,
+  tagNames: readonly string[],
+): FileSymbols {
+  if (path.extname(file).toLowerCase() !== ".vue") {
+    return extractFileSymbols(code, file, tagNames);
+  }
+  const merged = createFileSymbols();
+  for (const span of findScriptSpans(code)) {
+    const masked = maskOutside(code, [span]);
+    const symbols = extractFileSymbols(
+      masked,
+      `${file}${isScriptExtension(span.extension) ? span.extension : ".js"}`,
+      tagNames,
+    );
+    for (const [name, fragmentName] of symbols.fragments) {
+      merged.fragments.set(name, fragmentName);
+    }
+    for (const [name, object] of symbols.objects) {
+      merged.objects.set(name, object);
+    }
+    for (const [name, alias] of symbols.aliases) {
+      merged.aliases.set(name, alias);
+    }
+    for (const [name, importRef] of symbols.imports) {
+      merged.imports.set(name, importRef);
+    }
+    for (const [name, local] of symbols.exports) {
+      merged.exports.set(name, local);
+    }
+    merged.pendingObjectValues.push(...symbols.pendingObjectValues);
+  }
+  resolveIdentifierAliases(merged);
+  return merged;
+}
+
+function resolveImportPath(
+  importer: string,
+  specifier: string,
+  files: ReadonlySet<string>,
+): string | null {
+  if (!specifier.startsWith(".")) {
+    return null;
+  }
+  const base = path.resolve(path.dirname(importer), specifier);
+  const candidates = [base];
+  const swap: Record<string, readonly string[]> = {
+    ".js": [".ts", ".tsx", ".mts", ".cts"],
+    ".jsx": [".tsx"],
+    ".mjs": [".mts"],
+    ".cjs": [".cts"],
+  };
+  const extension = path.extname(base).toLowerCase();
+  const stem = base.slice(0, base.length - extension.length);
+  for (const replacement of swap[extension] ?? []) {
+    candidates.push(`${stem}${replacement}`);
+  }
+  for (const candidateExtension of MODULE_EXTENSIONS) {
+    candidates.push(`${base}${candidateExtension}`);
+  }
+  for (const candidateExtension of MODULE_EXTENSIONS) {
+    candidates.push(path.join(base, `index${candidateExtension}`));
+  }
+  return candidates.find((candidate) => files.has(candidate)) ?? null;
+}
+
+function mergeImportedSymbols(
+  importer: string,
+  local: FileSymbols,
+  modules: ReadonlyMap<string, FileSymbols>,
+  files: ReadonlySet<string>,
+  aliases: Readonly<Record<string, string>>,
+): FragmentSymbols {
+  const fragments = new Map(local.fragments);
+  const objects = new Map(
+    [...local.objects].map(([name, object]) => [name, new Map(object)] as const),
+  );
+
+  for (const [localName, importRef] of local.imports) {
+    const targetPath = resolveImportPath(importer, importRef.source, files);
+    const target = targetPath === null ? undefined : modules.get(targetPath);
+    if (target === undefined) {
+      continue;
+    }
+    if (importRef.imported === null) {
+      const namespace = new Map<string, string>();
+      for (const [exportedName, localTargetName] of target.exports) {
+        const fragmentName = target.fragments.get(localTargetName);
+        if (fragmentName !== undefined) {
+          namespace.set(exportedName, fragmentName);
+        }
+      }
+      if (namespace.size > 0) {
+        objects.set(localName, namespace);
+      }
+      continue;
+    }
+    const targetLocalName = target.exports.get(importRef.imported);
+    if (targetLocalName === undefined) {
+      continue;
+    }
+    const fragmentName = target.fragments.get(targetLocalName);
+    if (fragmentName !== undefined) {
+      fragments.set(localName, fragmentName);
+    }
+    const object = target.objects.get(targetLocalName);
+    if (object !== undefined) {
+      objects.set(localName, new Map(object));
+    }
+  }
+
+  return {
+    fragments,
+    objects,
+    aliases: new Map(Object.entries(aliases)),
+  };
+}
+
+function localFragmentSymbols(
+  local: FileSymbols,
+  aliases: Readonly<Record<string, string>> | undefined,
+): FragmentSymbols {
+  return {
+    fragments: local.fragments,
+    objects: local.objects,
+    aliases: new Map(Object.entries(aliases ?? {})),
+  };
+}
+
+function memberExpressionKey(text: string): { object: string; property: string } | null {
+  const match =
+    /^\s*([_$A-Za-z][_$0-9A-Za-z]*)\s*\.\s*([_$A-Za-z][_$0-9A-Za-z]*)\s*$/.exec(
+      text,
+    );
+  if (match?.[1] === undefined || match[2] === undefined) {
+    return null;
+  }
+  return { object: match[1], property: match[2] };
+}
+
 function isIgnored(code: string, line: number): boolean {
   const lines = code.split(/\r\n|\n|\r/);
   const index = line - 1;
@@ -186,11 +788,37 @@ function isIgnored(code: string, line: number): boolean {
 }
 
 /**
- * Find a fragment name in a statically evaluable interpolation (for example
- * `${gql\`fragment UserFields on User { id }\`}`). A bare identifier is *not*
- * static: it may resolve at runtime to anything.
+ * Find a fragment name in a statically evaluable interpolation. Inline
+ * fragment literals are handled directly; identifiers and object member
+ * expressions resolve through the file-level symbol table (or the explicit
+ * `fragmentAliases` fallback). Unknown identifiers remain dynamic.
  */
-function staticFragmentName(expression: RawExpression): string | null {
+function staticFragmentName(
+  expression: RawExpression,
+  symbols: FragmentSymbols,
+): string | null {
+  const trimmed = expression.text.trim();
+  if (expression.type === "Identifier") {
+    return symbols.fragments.get(trimmed) ?? symbols.aliases.get(trimmed) ?? null;
+  }
+  if (
+    expression.type === "MemberExpression" ||
+    expression.type === "OptionalMemberExpression"
+  ) {
+    const member = memberExpressionKey(trimmed);
+    if (member === null) {
+      return null;
+    }
+    const fragmentName = symbols.objects.get(member.object)?.get(member.property);
+    if (fragmentName !== undefined) {
+      return fragmentName;
+    }
+    return (
+      symbols.aliases.get(`${member.object}.${member.property}`) ??
+      symbols.aliases.get(trimmed) ??
+      null
+    );
+  }
   if (
     expression.type !== "TaggedTemplateExpression" &&
     expression.type !== "TemplateLiteral" &&
@@ -211,6 +839,7 @@ function buildTemplate(
   code: string,
   raw: RawTemplate,
   failOnWarnings: boolean,
+  symbols: FragmentSymbols,
 ): { template: PluckedTemplate | null; diagnostics: PluckDiagnostic[] } {
   const bodyStart = raw.start + 1;
   const bodyEnd = raw.end - 1;
@@ -236,7 +865,7 @@ function buildTemplate(
     const relativeStart = spanStart - bodyStart;
     const relativeEnd = spanEnd - bodyStart;
     const originalSpan = body.slice(relativeStart, relativeEnd);
-    const fragmentName = staticFragmentName(expression);
+    const fragmentName = staticFragmentName(expression, symbols);
 
     if (fragmentName !== null) {
       // Keep the replacement the same length (and line count) so later tokens
@@ -246,16 +875,9 @@ function buildTemplate(
       // blanked so they don't inject a bare top-level identifier.
       const blanked = blankPreservingNewlines(originalSpan);
       const precedesSpread = body.slice(0, relativeStart).trimEnd().endsWith("...");
-      let replacement = blanked;
-      if (precedesSpread) {
-        const firstNewline = blanked.search(/[\r\n]/);
-        const firstLineLen = firstNewline === -1 ? blanked.length : firstNewline;
-        if (firstLineLen >= fragmentName.length + 1) {
-          replacement = " " + fragmentName + blanked.slice(fragmentName.length + 1);
-        } else if (firstLineLen >= fragmentName.length) {
-          replacement = fragmentName + blanked.slice(fragmentName.length);
-        }
-      }
+      const replacement = precedesSpread
+        ? placeFragmentNameInBlank(blanked, fragmentName)
+        : blanked;
       body =
         body.slice(0, relativeStart) +
         replacement +
@@ -316,6 +938,7 @@ async function pluckTaggedCode(
   parsePath: string,
   tagNames: readonly string[],
   failOnWarnings: boolean,
+  symbols: FragmentSymbols,
 ): Promise<PluckFileResult> {
   const templates: PluckedTemplate[] = [];
   const diagnostics: PluckDiagnostic[] = [];
@@ -383,7 +1006,14 @@ async function pluckTaggedCode(
   }
 
   for (const raw of [...records.values()].sort((a, b) => a.start - b.start)) {
-    const built = buildTemplate(file, displayFile, code, raw, failOnWarnings);
+    const built = buildTemplate(
+      file,
+      displayFile,
+      code,
+      raw,
+      failOnWarnings,
+      symbols,
+    );
     diagnostics.push(...built.diagnostics);
     if (built.template !== null) {
       templates.push(built.template);
@@ -403,6 +1033,22 @@ export async function pluckFile(
   options: PluckFileOptions,
 ): Promise<PluckFileResult> {
   const file = path.resolve(filePath);
+  const tagNames = options.tagNames ?? DEFAULT_TAG_NAMES;
+  const local = buildFileSymbols(file, code, tagNames);
+  return pluckFileWithSymbols(
+    file,
+    code,
+    options,
+    localFragmentSymbols(local, options.fragmentAliases),
+  );
+}
+
+async function pluckFileWithSymbols(
+  file: string,
+  code: string,
+  options: PluckFileOptions,
+  symbols: FragmentSymbols,
+): Promise<PluckFileResult> {
   const displayFile =
     options.displayFile ?? toDisplayPath(options.configDir, file);
   const extension = path.extname(file).toLowerCase();
@@ -440,6 +1086,7 @@ export async function pluckFile(
         `${file}${isScriptExtension(span.extension) ? span.extension : ".js"}`,
         tagNames,
         failOnWarnings,
+        symbols,
       );
       templates.push(...result.templates);
       diagnostics.push(...result.diagnostics);
@@ -454,7 +1101,15 @@ export async function pluckFile(
     return { templates: [], diagnostics: [] };
   }
 
-  return pluckTaggedCode(file, displayFile, code, file, tagNames, failOnWarnings);
+  return pluckTaggedCode(
+    file,
+    displayFile,
+    code,
+    file,
+    tagNames,
+    failOnWarnings,
+    symbols,
+  );
 }
 
 function generatedOutputPaths(sourceConfig: SourceConfig, configDir: string): Set<string> {
@@ -512,11 +1167,12 @@ export async function pluckDocuments(
     .sort();
   const templates: PluckedTemplate[] = [];
   const diagnostics: PluckDiagnostic[] = [];
+  const tagNames = options.tagNames ?? DEFAULT_TAG_NAMES;
+  const contents = new Map<string, string>();
 
   for (const file of files) {
-    let code: string;
     try {
-      code = await fs.readFile(file, "utf8");
+      contents.set(file, await fs.readFile(file, "utf8"));
     } catch (error) {
       diagnostics.push({
         code: "DOCUMENT_PARSE_ERROR",
@@ -525,15 +1181,45 @@ export async function pluckDocuments(
         file,
         displayFile: toDisplayPath(configDir, file),
       });
-      continue;
     }
-    const result = await pluckFile(file, code, {
-      configDir,
-      ...(options.tagNames === undefined ? {} : { tagNames: options.tagNames }),
-      ...(options.failOnWarnings === undefined
-        ? {}
-        : { failOnWarnings: options.failOnWarnings }),
-    });
+  }
+
+  const fileSymbols = new Map<string, FileSymbols>();
+  for (const [file, code] of contents) {
+    const extension = path.extname(file).toLowerCase();
+    fileSymbols.set(
+      file,
+      TAGGED_FILE_EXTENSIONS.has(extension) || extension === ".vue"
+        ? buildFileSymbols(file, code, tagNames)
+        : createFileSymbols(),
+    );
+  }
+  const symbolFiles = new Set(fileSymbols.keys());
+
+  for (const [file, code] of contents) {
+    const local = fileSymbols.get(file) ?? createFileSymbols();
+    const symbols = mergeImportedSymbols(
+      file,
+      local,
+      fileSymbols,
+      symbolFiles,
+      options.fragmentAliases ?? {},
+    );
+    const result = await pluckFileWithSymbols(
+      file,
+      code,
+      {
+        configDir,
+        ...(options.tagNames === undefined ? {} : { tagNames: options.tagNames }),
+        ...(options.failOnWarnings === undefined
+          ? {}
+          : { failOnWarnings: options.failOnWarnings }),
+        ...(options.fragmentAliases === undefined
+          ? {}
+          : { fragmentAliases: options.fragmentAliases }),
+      },
+      symbols,
+    );
     templates.push(...result.templates);
     diagnostics.push(...result.diagnostics);
   }

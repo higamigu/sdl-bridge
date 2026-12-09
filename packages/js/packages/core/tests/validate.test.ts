@@ -356,6 +356,746 @@ describe("validator/validate", () => {
     expect(present.diagnostics).toEqual([]);
   });
 
+  it("resolves object-literal fragments and validates their operations (SB-01)", async () => {
+    await writeSchema();
+    await write(
+      "src/fragments.ts",
+      [
+        "import { gql } from 'graphql-tag';",
+        "",
+        "export const fragments = {",
+        "  basic: gql`",
+        "    fragment userBasicFields on User {",
+        "      id",
+        "      name",
+        "    }",
+        "  `,",
+        "};",
+        "",
+      ].join("\n"),
+    );
+    await write(
+      "src/users.ts",
+      [
+        "import { gql } from 'graphql-tag';",
+        "import { fragments } from './fragments';",
+        "",
+        "const query = gql`",
+        "  query WithObjectFragment {",
+        '    user(id: "1") {',
+        "      ...userBasicFields",
+        "      missingField",
+        "    }",
+        "  }",
+        "  ${fragments.basic}",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/**/*.ts"])),
+      { configDir: directory },
+    );
+
+    expect(report.sources.core?.documentCount).toBe(2);
+    expect(
+      report.diagnostics.some(
+        (diagnostic) => diagnostic.code === "DYNAMIC_INTERPOLATION",
+      ),
+    ).toBe(false);
+    expect(report.exitCode).toBe(1);
+    const invalid = report.diagnostics.find(
+      (diagnostic) => diagnostic.code === "INVALID_OPERATION",
+    );
+    expect(invalid).toMatchObject({
+      file: "src/users.ts",
+      line: 8,
+      column: 7,
+      severity: "error",
+    });
+    expect(invalid?.message).toContain(
+      'Cannot query field "missingField" on type "User".',
+    );
+  });
+
+  it("resolves imported identifier fragments and reports no unused fragments (SB-01)", async () => {
+    await writeSchema();
+    await write(
+      "src/fragments.ts",
+      [
+        "import { gql } from 'graphql-tag';",
+        "",
+        "export const userFields = gql`",
+        "  fragment UserFields on User {",
+        "    id",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+    await write(
+      "src/users.ts",
+      [
+        "import { gql } from 'graphql-tag';",
+        "import { userFields } from './fragments';",
+        "",
+        "const query = gql`",
+        "  query UserQuery {",
+        '    user(id: "1") {',
+        "      ...UserFields",
+        "    }",
+        "  }",
+        "  ${userFields}",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/**/*.ts"])),
+      { configDir: directory },
+    );
+    expect(report.exitCode).toBe(0);
+    expect(report.diagnostics).toEqual([]);
+  });
+
+  it("uses validation.fragmentAliases as an explicit fallback (SB-01)", async () => {
+    await writeSchema();
+    await write(
+      "src/fragments.graphql",
+      "fragment UserFields on User {\n  id\n}\n",
+    );
+    await write(
+      "src/users.ts",
+      [
+        "const query = gql`",
+        "  query WithAlias {",
+        '    user(id: "1") { ...${fragments.basic} }',
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const config: SdlBridgeConfig = {
+      ...configFor(sourceConfig(["src/**/*.{ts,graphql}"])),
+      validation: {
+        fragmentAliases: { "fragments.basic": "UserFields" },
+      },
+    };
+    const report = await validate(config, { configDir: directory });
+
+    expect(report.exitCode).toBe(0);
+    expect(report.diagnostics).toEqual([]);
+  });
+
+  it("does not report unused fragments referenced by a dynamic template (SB-02)", async () => {
+    await writeSchema();
+    await write(
+      "src/location.ts",
+      [
+        "import { gql } from 'graphql-tag';",
+        "",
+        "export const locationBasicFields = gql`",
+        "  fragment locationBasicFields on Query {",
+        "    ping",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+    await write(
+      "src/users.ts",
+      [
+        "import { gql } from 'graphql-tag';",
+        "import { locationBasicFields } from './location';",
+        "",
+        "const query = gql`",
+        "  query Dynamic($id: ID!) {",
+        "    user(id: ${id}) {",
+        "      ...locationBasicFields",
+        "    }",
+        "  }",
+        "  ${locationBasicFields}",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/**/*.ts"])),
+      { configDir: directory },
+    );
+
+    expect(report.exitCode).toBe(0);
+    expect(report.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
+      "DYNAMIC_INTERPOLATION",
+    ]);
+    expect(
+      report.diagnostics.some((diagnostic) =>
+        diagnostic.message.includes("is never used"),
+      ),
+    ).toBe(false);
+  });
+
+  it("detects duplicate operation names when one template is dynamic (SB-03)", async () => {
+    await writeSchema();
+    await write(
+      "src/a.ts",
+      "const A = gql`\n  query Same {\n    hello\n  }\n`;\n",
+    );
+    await write(
+      "src/b.ts",
+      [
+        "const B = gql`",
+        "  query Same {",
+        "    hello",
+        "  }",
+        "  ${someDynamicFragment}",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/**/*.ts"])),
+      { configDir: directory },
+    );
+
+    expect(report.exitCode).toBe(1);
+    const duplicate = report.diagnostics.find(
+      (diagnostic) => diagnostic.code === "DUPLICATE_OPERATION",
+    );
+    expect(duplicate).toMatchObject({ file: "src/b.ts", severity: "error" });
+    expect(duplicate?.message).toContain('Duplicate operation name "Same"');
+    expect(duplicate?.message).toContain("src/a.ts");
+    expect(
+      report.diagnostics.some(
+        (diagnostic) => diagnostic.code === "DYNAMIC_INTERPOLATION",
+      ),
+    ).toBe(true);
+  });
+
+  it("detects duplicate fragment names when one template is dynamic (SB-03)", async () => {
+    await writeSchema();
+    await write(
+      "src/a.graphql",
+      "fragment Shared on Query {\n  hello\n}\n",
+    );
+    await write(
+      "src/b.ts",
+      [
+        "const B = gql`",
+        "  fragment Shared on Query {",
+        "    hello",
+        "  }",
+        "  ${someDynamicFragment}",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/**/*.{ts,graphql}"])),
+      { configDir: directory },
+    );
+
+    expect(report.exitCode).toBe(1);
+    const duplicate = report.diagnostics.find(
+      (diagnostic) => diagnostic.code === "DUPLICATE_FRAGMENT",
+    );
+    expect(duplicate).toMatchObject({ file: "src/b.ts", severity: "error" });
+    expect(duplicate?.message).toContain('Duplicate fragment name "Shared"');
+    expect(duplicate?.message).toContain("src/a.graphql");
+  });
+
+  it("allows one anonymous operation per template (SB-04)", async () => {
+    await writeSchema();
+    await write(
+      "src/a.ts",
+      "const A = gql`\n  query {\n    hello\n  }\n`;\n",
+    );
+    await write(
+      "src/b.ts",
+      "const B = gql`\n  query {\n    hello\n  }\n`;\n",
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/**/*.ts"])),
+      { configDir: directory },
+    );
+    expect(report.exitCode).toBe(0);
+    expect(report.diagnostics).toEqual([]);
+  });
+
+  it("rejects two anonymous operations in one template (SB-04)", async () => {
+    await writeSchema();
+    await write(
+      "src/anonymous.ts",
+      [
+        "const Q = gql`",
+        "  query {",
+        "    hello",
+        "  }",
+        "  query {",
+        "    ping",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/anonymous.ts"])),
+      { configDir: directory },
+    );
+
+    expect(report.exitCode).toBe(1);
+    expect(
+      report.diagnostics.some(
+        (diagnostic) =>
+          diagnostic.code === "INVALID_OPERATION" &&
+          diagnostic.message.includes(
+            "This anonymous operation must be the only defined operation.",
+          ),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects anonymous operations when requireNamedOperations is enabled (SB-04)", async () => {
+    await writeSchema();
+    await write(
+      "src/a.ts",
+      "const A = gql`\n  query {\n    hello\n  }\n`;\n",
+    );
+    await write(
+      "src/b.ts",
+      "const B = gql`\n  query {\n    hello\n  }\n`;\n",
+    );
+
+    const config: SdlBridgeConfig = {
+      ...configFor(sourceConfig(["src/**/*.ts"])),
+      validation: { requireNamedOperations: true },
+    };
+    const report = await validate(config, { configDir: directory });
+
+    expect(report.exitCode).toBe(1);
+    const invalid = report.diagnostics.find(
+      (diagnostic) => diagnostic.code === "INVALID_OPERATION",
+    );
+    expect(invalid?.message).toContain("requireNamedOperations");
+    expect(invalid?.message.toLowerCase()).toContain("anonymous");
+    expect(
+      report.diagnostics.filter(
+        (diagnostic) => diagnostic.code === "INVALID_OPERATION",
+      ),
+    ).toHaveLength(2);
+  });
+
+  it("warns about client-only fields instead of failing validation (SB-06)", async () => {
+    await writeSchema();
+    await write(
+      "src/client.ts",
+      [
+        "const MOCK = gql`",
+        "  query MockProducts {",
+        "    mockProducts @client { id name }",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/client.ts"])),
+      { configDir: directory },
+    );
+
+    expect(report.exitCode).toBe(0);
+    expect(
+      report.diagnostics.some(
+        (diagnostic) => diagnostic.code === "INVALID_OPERATION",
+      ),
+    ).toBe(false);
+    const client = report.diagnostics.find(
+      (diagnostic) => diagnostic.code === "CLIENT_DIRECTIVE_FIELD",
+    );
+    expect(client).toMatchObject({
+      severity: "warning",
+      file: "src/client.ts",
+      line: 3,
+      column: 5,
+    });
+    expect(client?.message).toContain("mockProducts");
+    expect(client?.message).toContain("@client");
+  });
+
+  it("validates client-only fields declared by clientSchema (SB-06)", async () => {
+    await writeSchema();
+    await write(
+      "schema/client.graphql",
+      [
+        "type MockProduct {",
+        "  id: ID!",
+        "  name: String",
+        "}",
+        "",
+        "extend type Query {",
+        "  mockProducts: [MockProduct!]!",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    await write(
+      "src/client.ts",
+      [
+        "const MOCK = gql`",
+        "  query MockProducts {",
+        "    mockProducts @client { id name }",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const config: SdlBridgeConfig = {
+      ...configFor(sourceConfig(["src/client.ts"])),
+      validation: { clientSchema: "schema/client.graphql" },
+    };
+    const report = await validate(config, { configDir: directory });
+
+    expect(report.exitCode).toBe(0);
+    expect(report.diagnostics).toEqual([]);
+  });
+
+  it("accepts inline clientSchema SDL and still validates client fields (SB-06)", async () => {
+    await writeSchema();
+    await write(
+      "src/client.ts",
+      [
+        "const MOCK = gql`",
+        "  query MockProducts {",
+        "    mockProducts @client { id missing }",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const config: SdlBridgeConfig = {
+      ...configFor(sourceConfig(["src/client.ts"])),
+      validation: {
+        clientSchema: [
+          "type MockProduct {",
+          "  id: ID!",
+          "  name: String",
+          "}",
+          "extend type Query {",
+          "  mockProducts: [MockProduct!]!",
+          "}",
+        ].join("\n"),
+      },
+    };
+    const report = await validate(config, { configDir: directory });
+
+    expect(report.exitCode).toBe(1);
+    expect(
+      report.diagnostics.some(
+        (diagnostic) =>
+          diagnostic.code === "INVALID_OPERATION" &&
+          diagnostic.message.includes(
+            'Cannot query field "missing" on type "MockProduct"',
+          ),
+      ),
+    ).toBe(true);
+    expect(
+      report.diagnostics.some(
+        (diagnostic) => diagnostic.code === "CLIENT_DIRECTIVE_FIELD",
+      ),
+    ).toBe(false);
+  });
+
+  it("accepts clientSchema definitions for existing server types (SB-06)", async () => {
+    await writeSchema();
+    await write(
+      "src/client.ts",
+      [
+        "const MOCK = gql`",
+        "  query MockProducts {",
+        "    mockProducts @client { id name }",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const config: SdlBridgeConfig = {
+      ...configFor(sourceConfig(["src/client.ts"])),
+      validation: {
+        clientSchema: [
+          "type MockProduct {",
+          "  id: ID!",
+          "  name: String",
+          "}",
+          "type Query {",
+          "  mockProducts: [MockProduct!]!",
+          "}",
+        ].join("\n"),
+      },
+    };
+    const report = await validate(config, { configDir: directory });
+
+    expect(report.exitCode).toBe(0);
+    expect(report.diagnostics).toEqual([]);
+  });
+
+  it("strips client directives from server-known fields without warnings (SB-06)", async () => {
+    await writeSchema();
+    await write(
+      "src/client.ts",
+      [
+        "const Q = gql`",
+        "  query KnownClientFields {",
+        "    hello @client",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/client.ts"])),
+      { configDir: directory },
+    );
+
+    expect(report.exitCode).toBe(0);
+    expect(report.diagnostics).toEqual([]);
+  });
+
+  it("honors custom clientDirectives (SB-06)", async () => {
+    await writeSchema();
+    await write(
+      "src/client.ts",
+      [
+        "const MOCK = gql`",
+        "  query MockProducts {",
+        "    mockProducts @clientOnly { id }",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const config: SdlBridgeConfig = {
+      ...configFor(sourceConfig(["src/client.ts"])),
+      validation: { clientDirectives: ["clientOnly"] },
+    };
+    const report = await validate(config, { configDir: directory });
+
+    expect(report.exitCode).toBe(0);
+    const client = report.diagnostics.find(
+      (diagnostic) => diagnostic.code === "CLIENT_DIRECTIVE_FIELD",
+    );
+    expect(client).toMatchObject({ severity: "warning", file: "src/client.ts" });
+    expect(client?.message).toContain("@clientOnly");
+  });
+
+  it("defaults noUnusedFragments to a warning (SB-07)", async () => {
+    await writeSchema();
+    await write(
+      "src/fragments.graphql",
+      "fragment Unused on User {\n  id\n}\n",
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/**/*.graphql"])),
+      { configDir: directory },
+    );
+
+    expect(report.exitCode).toBe(0);
+    const unused = report.diagnostics.find((diagnostic) =>
+      diagnostic.message.includes('Fragment "Unused" is never used'),
+    );
+    expect(unused).toMatchObject({
+      code: "INVALID_OPERATION",
+      severity: "warning",
+      file: "src/fragments.graphql",
+      line: 1,
+      column: 10,
+    });
+  });
+
+  it("upgrades rule warnings when failOnWarnings is enabled (SB-07)", async () => {
+    await writeSchema();
+    await write(
+      "src/fragments.graphql",
+      "fragment Unused on User {\n  id\n}\n",
+    );
+
+    const report = await validate(
+      {
+        ...configFor(sourceConfig(["src/**/*.graphql"])),
+        validation: {
+          failOnWarnings: true,
+          rules: { noUnusedFragments: "warn" },
+        },
+      },
+      { configDir: directory },
+    );
+
+    expect(report.exitCode).toBe(1);
+    expect(
+      report.diagnostics.find((diagnostic) =>
+        diagnostic.message.includes('Fragment "Unused" is never used'),
+      ),
+    ).toMatchObject({ severity: "error" });
+  });
+
+  it("rejects anonymous operations in dynamic templates (SB-04)", async () => {
+    await writeSchema();
+    await write(
+      "src/dynamic.ts",
+      [
+        "const query = gql`",
+        "  query($id: ID!) {",
+        "    user(id: ${id}) { id }",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const config: SdlBridgeConfig = {
+      ...configFor(sourceConfig(["src/dynamic.ts"])),
+      validation: { requireNamedOperations: true },
+    };
+    const report = await validate(config, { configDir: directory });
+
+    expect(report.exitCode).toBe(1);
+    expect(
+      report.diagnostics.filter(
+        (diagnostic) =>
+          diagnostic.code === "INVALID_OPERATION" &&
+          diagnostic.message.includes("requireNamedOperations"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      report.diagnostics.some(
+        (diagnostic) => diagnostic.code === "DYNAMIC_INTERPOLATION",
+      ),
+    ).toBe(true);
+  });
+
+  it("supports all noUnusedFragments policies (SB-07)", async () => {
+    await writeSchema();
+    await write(
+      "src/fragments.graphql",
+      "fragment Unused on User {\n  id\n}\n",
+    );
+
+    const off = await validate(
+      {
+        ...configFor(sourceConfig(["src/**/*.graphql"])),
+        validation: { rules: { noUnusedFragments: "off" } },
+      },
+      { configDir: directory },
+    );
+    expect(off.exitCode).toBe(0);
+    expect(off.diagnostics).toEqual([]);
+
+    const error = await validate(
+      {
+        ...configFor(sourceConfig(["src/**/*.graphql"])),
+        validation: { rules: { noUnusedFragments: "error" } },
+      },
+      { configDir: directory },
+    );
+    expect(error.exitCode).toBe(1);
+    expect(
+      error.diagnostics.find((diagnostic) =>
+        diagnostic.message.includes('Fragment "Unused" is never used'),
+      ),
+    ).toMatchObject({ severity: "error" });
+  });
+
+  it("supports loneAnonymousOperation policies (SB-07)", async () => {
+    await writeSchema();
+    await write(
+      "src/anonymous.ts",
+      [
+        "const Q = gql`",
+        "  query {",
+        "    hello",
+        "  }",
+        "  query {",
+        "    ping",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const warn = await validate(
+      {
+        ...configFor(sourceConfig(["src/anonymous.ts"])),
+        validation: { rules: { loneAnonymousOperation: "warn" } },
+      },
+      { configDir: directory },
+    );
+    expect(warn.exitCode).toBe(0);
+    const warning = warn.diagnostics.find((diagnostic) =>
+      diagnostic.message.includes(
+        "This anonymous operation must be the only defined operation.",
+      ),
+    );
+    expect(warning).toMatchObject({ severity: "warning" });
+
+    const off = await validate(
+      {
+        ...configFor(sourceConfig(["src/anonymous.ts"])),
+        validation: { rules: { loneAnonymousOperation: "off" } },
+      },
+      { configDir: directory },
+    );
+    expect(off.exitCode).toBe(0);
+    expect(off.diagnostics).toEqual([]);
+  });
+
+  it("supports uniqueOperationNames policies (SB-07)", async () => {
+    await writeSchema();
+    await write("src/a.graphql", "query Same {\n  hello\n}\n");
+    await write("src/b.graphql", "query Same {\n  hello\n}\n");
+
+    const warn = await validate(
+      {
+        ...configFor(sourceConfig(["src/**/*.graphql"])),
+        validation: { rules: { uniqueOperationNames: "warn" } },
+      },
+      { configDir: directory },
+    );
+    expect(warn.exitCode).toBe(0);
+    expect(
+      warn.diagnostics.find(
+        (diagnostic) => diagnostic.code === "DUPLICATE_OPERATION",
+      ),
+    ).toMatchObject({ severity: "warning" });
+
+    const off = await validate(
+      {
+        ...configFor(sourceConfig(["src/**/*.graphql"])),
+        validation: { rules: { uniqueOperationNames: "off" } },
+      },
+      { configDir: directory },
+    );
+    expect(off.exitCode).toBe(0);
+    expect(
+      off.diagnostics.some(
+        (diagnostic) => diagnostic.code === "DUPLICATE_OPERATION",
+      ),
+    ).toBe(false);
+  });
+
   it("warns on dynamic interpolations unless failOnWarnings is enabled", async () => {
     await writeSchema();
     const code = [

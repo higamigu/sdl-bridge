@@ -2,24 +2,33 @@ import * as path from "node:path";
 import {
   GraphQLError,
   Kind,
+  LoneAnonymousOperationRule,
+  NoUnusedFragmentsRule,
   Source,
+  TypeInfo,
   UniqueFragmentNamesRule,
   UniqueOperationNamesRule,
   buildSchema,
+  extendSchema,
   parse,
   specifiedRules,
   validate as validateGraphQL,
+  visit,
+  visitWithTypeInfo,
   type DefinitionNode,
   type DocumentNode,
+  type FieldNode,
   type FragmentDefinitionNode,
   type GraphQLSchema,
   type OperationDefinitionNode,
+  type SelectionSetNode,
 } from "graphql";
 import { readFileIfExists } from "../atomic-fs.js";
 import {
   validateConfig,
   type SdlBridgeConfig,
   type SourceConfig,
+  type ValidationRulePolicy,
 } from "../config.js";
 import { ConfigError } from "../errors.js";
 import { CACHE_DIRECTORY } from "../pipeline/runner.js";
@@ -29,6 +38,7 @@ import {
   toDisplayPath,
   type Diagnostic,
   type DiagnosticCode,
+  type DiagnosticSeverity,
   type SourceReport,
   type ValidationReport,
 } from "./diagnostics.js";
@@ -51,6 +61,71 @@ interface ParsedDocument {
   source: Source;
   template: PluckedTemplate;
   definitions: readonly DefinitionNode[];
+}
+
+interface FragmentEntry {
+  definition: FragmentDefinitionNode;
+  template: PluckedTemplate;
+}
+
+interface ValidationPolicy {
+  noUnusedFragments: ValidationRulePolicy;
+  loneAnonymousOperation: ValidationRulePolicy;
+  uniqueOperationNames: ValidationRulePolicy;
+  requireNamedOperations: boolean;
+  clientDirectives: ReadonlySet<string>;
+  failOnWarnings: boolean;
+}
+
+interface NameOccurrence {
+  name: string;
+  kind: "operation" | "fragment";
+  file: string;
+  line: number;
+  column: number;
+}
+
+const DEFAULT_VALIDATION_RULES = {
+  noUnusedFragments: "warn",
+  loneAnonymousOperation: "error",
+  uniqueOperationNames: "error",
+} as const;
+
+function resolveValidationPolicy(
+  configured: ValidationRulePolicy | undefined,
+  fallback: ValidationRulePolicy,
+): ValidationRulePolicy {
+  return configured ?? fallback;
+}
+
+function policySeverity(
+  policy: Exclude<ValidationRulePolicy, "off">,
+  failOnWarnings: boolean,
+): DiagnosticSeverity {
+  if (policy === "error") {
+    return "error";
+  }
+  return failOnWarnings ? "error" : "warning";
+}
+
+function dedupeDiagnostics(diagnostics: readonly Diagnostic[]): Diagnostic[] {
+  const seen = new Set<string>();
+  const unique: Diagnostic[] = [];
+  for (const diagnostic of diagnostics) {
+    const key = [
+      diagnostic.code,
+      diagnostic.severity,
+      diagnostic.file ?? "",
+      diagnostic.line ?? 0,
+      diagnostic.column ?? 0,
+      diagnostic.message,
+    ].join("\u0000");
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(diagnostic);
+    }
+  }
+  return unique;
 }
 
 /** Resolve the local SDL path, including the documented cache fallback. */
@@ -172,118 +247,772 @@ function schemaDiagnostics(
   ];
 }
 
+function isInlineClientSdl(value: string): boolean {
+  const trimmed = value.trim();
+  if (/\.(graphql|gql)$/i.test(trimmed)) {
+    return false;
+  }
+  return (
+    trimmed.includes("\n") ||
+    /^(#|extend\s|(type|interface|union|enum|input|scalar|schema|directive)\s)/.test(
+      trimmed,
+    )
+  );
+}
+
+interface ClientSchemaResult {
+  document: DocumentNode | null;
+  diagnostics: Diagnostic[];
+}
+
+async function loadClientSchema(
+  sourceName: string,
+  validation: SdlBridgeConfig["validation"],
+  configDir: string,
+): Promise<ClientSchemaResult> {
+  const configured = validation?.clientSchema;
+  if (configured === undefined) {
+    return { document: null, diagnostics: [] };
+  }
+
+  let sdl: string;
+  let displayPath: string | undefined;
+  if (isInlineClientSdl(configured)) {
+    sdl = configured;
+  } else {
+    const absolute = path.resolve(configDir, configured);
+    displayPath = toDisplayPath(configDir, absolute);
+    let bytes: Buffer | null;
+    try {
+      bytes = await readFileIfExists(absolute);
+    } catch (error) {
+      return {
+        document: null,
+        diagnostics: [
+          {
+            code: "CONFIG_ERROR",
+            severity: "error",
+            message: `Failed to read client schema ${displayPath}: ${errorMessage(error)}`,
+            source: sourceName,
+            file: displayPath,
+          },
+        ],
+      };
+    }
+    if (bytes === null) {
+      return {
+        document: null,
+        diagnostics: [
+          {
+            code: "CONFIG_ERROR",
+            severity: "error",
+            message: `Client schema not found: ${displayPath}.`,
+            source: sourceName,
+            file: displayPath,
+            hint: "Set validation.clientSchema to inline SDL or a valid .graphql path.",
+          },
+        ],
+      };
+    }
+    sdl = bytes.toString("utf8");
+  }
+
+  try {
+    return {
+      document: parse(
+        new Source(sdl, displayPath ?? "<validation.clientSchema>"),
+      ),
+      diagnostics: [],
+    };
+  } catch (error) {
+    const syntaxError = error instanceof GraphQLError ? error : undefined;
+    const location = syntaxError?.locations?.[0];
+    return {
+      document: null,
+      diagnostics: [
+        {
+          code: "SDL_INVALID",
+          severity: "error",
+          message: `Invalid client schema${displayPath === undefined ? "" : ` ${displayPath}`}: ${
+            syntaxError?.message ?? errorMessage(error)
+          }`,
+          source: sourceName,
+          ...(displayPath === undefined ? {} : { file: displayPath }),
+          ...(location === undefined
+            ? {}
+            : { line: location.line, column: location.column }),
+          hint: "Fix validation.clientSchema so it parses as GraphQL SDL.",
+        },
+      ],
+    };
+  }
+}
+
+function extensionKindFor(kind: string): Kind | null {
+  switch (kind) {
+    case Kind.SCALAR_TYPE_DEFINITION:
+      return Kind.SCALAR_TYPE_EXTENSION;
+    case Kind.OBJECT_TYPE_DEFINITION:
+      return Kind.OBJECT_TYPE_EXTENSION;
+    case Kind.INTERFACE_TYPE_DEFINITION:
+      return Kind.INTERFACE_TYPE_EXTENSION;
+    case Kind.UNION_TYPE_DEFINITION:
+      return Kind.UNION_TYPE_EXTENSION;
+    case Kind.ENUM_TYPE_DEFINITION:
+      return Kind.ENUM_TYPE_EXTENSION;
+    case Kind.INPUT_OBJECT_TYPE_DEFINITION:
+      return Kind.INPUT_OBJECT_TYPE_EXTENSION;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Treat client-schema type definitions for existing server types as
+ * extensions. This lets users write `type Query { clientField: ... }` as well
+ * as the stricter `extend type Query { ... }`.
+ */
+function adaptClientDocumentToSchema(
+  schema: GraphQLSchema,
+  document: DocumentNode,
+): DocumentNode {
+  const definitions = document.definitions.map((definition) => {
+    const extensionKind = extensionKindFor(definition.kind);
+    if (extensionKind === null || !("name" in definition)) {
+      return definition;
+    }
+    const name = definition.name?.value;
+    if (name === undefined || schema.getType(name) === undefined) {
+      return definition;
+    }
+    return { ...definition, kind: extensionKind } as DefinitionNode;
+  });
+  return { kind: Kind.DOCUMENT, definitions };
+}
+
+function extendSchemaWithClient(
+  sourceName: string,
+  schema: GraphQLSchema,
+  clientDocument: DocumentNode,
+  validation: SdlBridgeConfig["validation"],
+  configDir: string,
+): { schema: GraphQLSchema; diagnostics: Diagnostic[] } {
+  try {
+    return {
+      schema: extendSchema(
+        schema,
+        adaptClientDocumentToSchema(schema, clientDocument),
+      ),
+      diagnostics: [],
+    };
+  } catch (error) {
+    const configured = validation?.clientSchema ?? "<validation.clientSchema>";
+    const displayPath = isInlineClientSdl(configured)
+      ? undefined
+      : toDisplayPath(configDir, path.resolve(configDir, configured));
+    return {
+      schema,
+      diagnostics: [
+        {
+          code: "SDL_INVALID",
+          severity: "error",
+          message: `Invalid client schema${displayPath === undefined ? "" : ` ${displayPath}`}: ${errorMessage(error)}`,
+          source: sourceName,
+          ...(displayPath === undefined ? {} : { file: displayPath }),
+          hint: "Client schemas may add types or use `extend type` for existing types.",
+        },
+      ],
+    };
+  }
+}
+
 function duplicateNameDiagnostics(
   sourceName: string,
-  documents: readonly ParsedDocument[],
+  occurrences: readonly NameOccurrence[],
+  policy: ValidationPolicy,
 ): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
+  const seen = new Map<string, Map<string, NameOccurrence>>();
 
-  const check = (
-    nameOf: (definition: DefinitionNode) => string | undefined,
-    code: "DUPLICATE_OPERATION" | "DUPLICATE_FRAGMENT",
-    kind: string,
-  ): void => {
-    const seen = new Map<string, { file: string; line: number; column: number }>();
-    for (const document of documents) {
-      for (const definition of document.definitions) {
-        const name = nameOf(definition);
-        if (name === undefined) {
-          continue;
-        }
-        const template = document.template;
-        const location = locationForNode(
-          template,
-          "name" in definition ? definition.name : undefined,
-        );
-        const current = {
-          file: template.displayFile,
-          line: location?.line ?? template.line,
-          column: location?.column ?? template.column,
-        };
-        const previous = seen.get(name);
-        if (previous === undefined) {
-          seen.set(name, current);
-          continue;
-        }
-        diagnostics.push({
-          code,
-          severity: "error",
-          message:
-            `Duplicate ${kind} name "${name}" (also defined at ` +
-            `${previous.file}:${previous.line}:${previous.column}).`,
-          source: sourceName,
-          file: current.file,
-          line: current.line,
-          column: current.column,
-        });
-      }
+  for (const occurrence of occurrences) {
+    if (
+      occurrence.kind === "operation" &&
+      policy.uniqueOperationNames === "off"
+    ) {
+      continue;
+    }
+    const byName = seen.get(occurrence.kind) ?? new Map<string, NameOccurrence>();
+    seen.set(occurrence.kind, byName);
+    const previous = byName.get(occurrence.name);
+    if (previous === undefined) {
+      byName.set(occurrence.name, occurrence);
+      continue;
+    }
+    const severity =
+      occurrence.kind === "operation" && policy.uniqueOperationNames === "warn"
+        ? policySeverity("warn", policy.failOnWarnings)
+        : "error";
+    diagnostics.push({
+      code:
+        occurrence.kind === "operation"
+          ? "DUPLICATE_OPERATION"
+          : "DUPLICATE_FRAGMENT",
+      severity,
+      message:
+        `Duplicate ${occurrence.kind} name "${occurrence.name}" (also defined at ` +
+        `${previous.file}:${previous.line}:${previous.column}).`,
+      source: sourceName,
+      file: occurrence.file,
+      line: occurrence.line,
+      column: occurrence.column,
+    });
+  }
+
+  return diagnostics;
+}
+
+function locationInBody(
+  template: PluckedTemplate,
+  body: string,
+  index: number,
+): { line: number; column: number } {
+  const lines = body.slice(0, index).split(/\r\n|\n|\r/);
+  const line = lines.length;
+  const column = (lines[lines.length - 1]?.length ?? 0) + 1;
+  return mapRelative(template, line, column);
+}
+
+/**
+ * Mask GraphQL comments and string literals while preserving every offset.
+ * Raw scans for names and spreads must not match text inside either.
+ */
+function maskGraphQLCommentsAndStrings(body: string): string {
+  const characters = body.split("");
+  const blank = (index: number): void => {
+    const character = body[index];
+    if (character !== "\n" && character !== "\r") {
+      characters[index] = " ";
     }
   };
 
-  check(
-    (definition) =>
-      definition.kind === Kind.OPERATION_DEFINITION
-        ? (definition as OperationDefinitionNode).name?.value
-        : undefined,
-    "DUPLICATE_OPERATION",
-    "operation",
+  let index = 0;
+  while (index < body.length) {
+    const character = body[index];
+    if (character === "#") {
+      while (
+        index < body.length &&
+        body[index] !== "\n" &&
+        body[index] !== "\r"
+      ) {
+        blank(index);
+        index += 1;
+      }
+      continue;
+    }
+    if (character !== '"') {
+      index += 1;
+      continue;
+    }
+    if (body.startsWith('"""', index)) {
+      blank(index);
+      blank(index + 1);
+      blank(index + 2);
+      index += 3;
+      while (index < body.length) {
+        if (body.startsWith('"""', index)) {
+          blank(index);
+          blank(index + 1);
+          blank(index + 2);
+          index += 3;
+          break;
+        }
+        blank(index);
+        index += 1;
+      }
+      continue;
+    }
+    blank(index);
+    index += 1;
+    while (index < body.length) {
+      if (body[index] === "\\") {
+        blank(index);
+        if (index + 1 < body.length) {
+          blank(index + 1);
+        }
+        index += 2;
+        continue;
+      }
+      const current = body[index];
+      blank(index);
+      index += 1;
+      if (current === '"' || current === "\n" || current === "\r") {
+        break;
+      }
+    }
+  }
+  return characters.join("");
+}
+
+function rawNameOccurrences(template: PluckedTemplate): NameOccurrence[] {
+  const occurrences: NameOccurrence[] = [];
+  const body = maskGraphQLCommentsAndStrings(template.body);
+  const patterns: Array<{
+    kind: "operation" | "fragment";
+    pattern: RegExp;
+    nameGroup: number;
+  }> = [
+    {
+      kind: "operation",
+      pattern: /\b(?:query|mutation|subscription)\s+([_A-Za-z][_0-9A-Za-z]*)\b/g,
+      nameGroup: 1,
+    },
+    {
+      kind: "fragment",
+      pattern: /\bfragment\s+([_A-Za-z][_0-9A-Za-z]*)\b/g,
+      nameGroup: 1,
+    },
+  ];
+  for (const { kind, pattern, nameGroup } of patterns) {
+    for (const match of body.matchAll(pattern)) {
+      const name = match[nameGroup];
+      if (name === undefined || match.index === undefined) {
+        continue;
+      }
+      const offset = match[0].indexOf(name);
+      const location = locationInBody(
+        template,
+        template.body,
+        match.index + (offset < 0 ? 0 : offset),
+      );
+      occurrences.push({
+        kind,
+        name,
+        file: template.displayFile,
+        line: location.line,
+        column: location.column,
+      });
+    }
+  }
+  return occurrences;
+}
+
+function parsedNameOccurrences(
+  document: ParsedDocument,
+): NameOccurrence[] {
+  const occurrences: NameOccurrence[] = [];
+  for (const definition of document.definitions) {
+    if (definition.kind === Kind.OPERATION_DEFINITION) {
+      const operation = definition as OperationDefinitionNode;
+      if (operation.name === undefined) {
+        continue;
+      }
+      const location = locationForNode(document.template, operation.name);
+      occurrences.push({
+        kind: "operation",
+        name: operation.name.value,
+        file: document.template.displayFile,
+        line: location?.line ?? document.template.line,
+        column: location?.column ?? document.template.column,
+      });
+      continue;
+    }
+    if (definition.kind === Kind.FRAGMENT_DEFINITION) {
+      const fragment = definition as FragmentDefinitionNode;
+      const location = locationForNode(document.template, fragment.name);
+      occurrences.push({
+        kind: "fragment",
+        name: fragment.name.value,
+        file: document.template.displayFile,
+        line: location?.line ?? document.template.line,
+        column: location?.column ?? document.template.column,
+      });
+    }
+  }
+  return occurrences;
+}
+
+function collectFragmentDefinitions(
+  documents: readonly ParsedDocument[],
+): Map<string, FragmentEntry> {
+  const fragments = new Map<string, FragmentEntry>();
+  for (const document of documents) {
+    for (const definition of document.definitions) {
+      if (definition.kind !== Kind.FRAGMENT_DEFINITION) {
+        continue;
+      }
+      const fragment = definition as FragmentDefinitionNode;
+      if (!fragments.has(fragment.name.value)) {
+        fragments.set(fragment.name.value, {
+          definition: fragment,
+          template: document.template,
+        });
+      }
+    }
+  }
+  return fragments;
+}
+
+function referencedFragmentNames(templates: readonly PluckedTemplate[]): Set<string> {
+  const names = new Set<string>();
+  const pattern = /\.\.\.\s*([_A-Za-z][_0-9A-Za-z]*)/g;
+  for (const template of templates) {
+    const body = maskGraphQLCommentsAndStrings(template.body);
+    for (const match of body.matchAll(pattern)) {
+      const name = match[1];
+      if (name !== undefined) {
+        names.add(name);
+      }
+    }
+  }
+  return names;
+}
+
+function documentWithTransitiveFragments(
+  definitions: readonly DefinitionNode[],
+  fragments: ReadonlyMap<string, FragmentEntry>,
+): DocumentNode {
+  const included = new Map<string, FragmentDefinitionNode>();
+  const ownNames = new Set<string>();
+  for (const definition of definitions) {
+    if (definition.kind !== Kind.FRAGMENT_DEFINITION) {
+      continue;
+    }
+    const fragment = definition as FragmentDefinitionNode;
+    ownNames.add(fragment.name.value);
+    included.set(fragment.name.value, fragment);
+  }
+
+  const queue: DefinitionNode[] = [...definitions];
+  while (queue.length > 0) {
+    const definition = queue.pop();
+    if (definition === undefined) {
+      break;
+    }
+    const spreads = new Set<string>();
+    visit(definition, {
+      FragmentSpread(node) {
+        spreads.add(node.name.value);
+      },
+    });
+    for (const name of spreads) {
+      if (included.has(name)) {
+        continue;
+      }
+      const entry = fragments.get(name);
+      if (entry === undefined) {
+        continue;
+      }
+      included.set(name, entry.definition);
+      queue.push(entry.definition);
+    }
+  }
+
+  const extra = [...included.values()].filter(
+    (fragment) => !ownNames.has(fragment.name.value),
   );
-  check(
-    (definition) =>
-      definition.kind === Kind.FRAGMENT_DEFINITION
-        ? (definition as FragmentDefinitionNode).name.value
-        : undefined,
-    "DUPLICATE_FRAGMENT",
-    "fragment",
+  return {
+    kind: Kind.DOCUMENT,
+    definitions: [...definitions, ...extra],
+  };
+}
+
+function clientDirectiveName(
+  node: { directives?: readonly { name: { value: string } }[] },
+  clientDirectives: ReadonlySet<string>,
+): string | undefined {
+  for (const directive of node.directives ?? []) {
+    if (clientDirectives.has(directive.name.value)) {
+      return directive.name.value;
+    }
+  }
+  return undefined;
+}
+
+interface SkippedClientField {
+  node: FieldNode;
+  directive: string;
+}
+
+function ensureNonEmptySelectionSets(document: DocumentNode): DocumentNode {
+  return visit(document, {
+    SelectionSet(node: SelectionSetNode) {
+      if (node.selections.length > 0) {
+        return undefined;
+      }
+      return {
+        ...node,
+        selections: [
+          {
+            kind: Kind.FIELD,
+            name: { kind: Kind.NAME, value: "__typename" },
+          },
+        ],
+      };
+    },
+  }) as DocumentNode;
+}
+
+function prepareClientDirectives(
+  schema: GraphQLSchema,
+  document: DocumentNode,
+  clientDirectives: ReadonlySet<string>,
+): { document: DocumentNode; skipped: SkippedClientField[] } {
+  if (clientDirectives.size === 0) {
+    return { document, skipped: [] };
+  }
+
+  const skipped: SkippedClientField[] = [];
+  const typeInfo = new TypeInfo(schema);
+  visit(
+    document,
+    visitWithTypeInfo(typeInfo, {
+      Field(node) {
+        const directive = clientDirectiveName(node, clientDirectives);
+        if (directive !== undefined && typeInfo.getFieldDef() === undefined) {
+          skipped.push({ node, directive });
+        }
+      },
+    }),
   );
 
-  return diagnostics;
+  const skippedNodes = new Set<FieldNode>(
+    skipped.map((entry) => entry.node),
+  );
+  const cleaned = visit(document, {
+    Directive(node) {
+      if (clientDirectives.has(node.name.value)) {
+        return null;
+      }
+    },
+    Field(node) {
+      if (skippedNodes.has(node)) {
+        return null;
+      }
+    },
+  }) as DocumentNode;
+
+  return { document: ensureNonEmptySelectionSets(cleaned), skipped };
+}
+
+function templateForNode(
+  bySource: ReadonlyMap<Source, PluckedTemplate>,
+  node: { loc?: { source?: Source } | null } | null | undefined,
+  fallback: PluckedTemplate,
+): PluckedTemplate {
+  const source = node?.loc?.source;
+  if (source === undefined) {
+    return fallback;
+  }
+  return bySource.get(source) ?? fallback;
+}
+
+function validationErrorDiagnostics(
+  sourceName: string,
+  error: GraphQLError,
+  fallbackTemplate: PluckedTemplate,
+  bySource: ReadonlyMap<Source, PluckedTemplate>,
+  severity: DiagnosticSeverity,
+): Diagnostic[] {
+  const source = error.source ?? error.nodes?.[0]?.loc?.source;
+  const template =
+    source === undefined ? fallbackTemplate : bySource.get(source) ?? fallbackTemplate;
+  const relative = error.locations?.[0];
+  const token = error.nodes?.[0]?.loc?.startToken;
+  const location =
+    relative !== undefined
+      ? mapRelative(template, relative.line, relative.column)
+      : token === undefined
+        ? undefined
+        : mapRelative(template, token.line, token.column);
+
+  return [
+    {
+      code: "INVALID_OPERATION",
+      severity,
+      message: error.message,
+      source: sourceName,
+      file: template.displayFile,
+      ...(location === undefined
+        ? {}
+        : { line: location.line, column: location.column }),
+    },
+  ];
 }
 
 function validationDiagnostics(
   sourceName: string,
   schema: GraphQLSchema,
   documents: readonly ParsedDocument[],
+  policy: ValidationPolicy,
 ): Diagnostic[] {
   const bySource = new Map<Source, PluckedTemplate>();
   for (const document of documents) {
     bySource.set(document.source, document.template);
   }
+  const fragments = collectFragmentDefinitions(documents);
 
-  const combined: DocumentNode = {
-    kind: Kind.DOCUMENT,
-    definitions: documents.flatMap((document) => document.definitions),
-  };
-  // Duplicate names are reported by duplicateNameDiagnostics with our stable
-  // codes; keep every other specified rule (including NoUnusedFragmentsRule).
+  // Duplicate names and unused fragments are handled by our own
+  // source-wide passes so they can include dynamic templates and remain
+  // configurable.
   const rules = specifiedRules.filter(
     (rule) =>
-      rule !== UniqueOperationNamesRule && rule !== UniqueFragmentNamesRule,
+      rule !== UniqueOperationNamesRule &&
+      rule !== UniqueFragmentNamesRule &&
+      rule !== NoUnusedFragmentsRule &&
+      rule !== LoneAnonymousOperationRule,
   );
 
   const diagnostics: Diagnostic[] = [];
-  for (const error of validateGraphQL(schema, combined, rules)) {
-    const source = error.source ?? error.nodes?.[0]?.loc?.source;
-    const template = source === undefined ? undefined : bySource.get(source);
-    const relative = error.locations?.[0];
-    const token = error.nodes?.[0]?.loc?.startToken;
-    const location =
-      template === undefined
-        ? undefined
-        : relative !== undefined
-          ? mapRelative(template, relative.line, relative.column)
-          : token === undefined
-            ? undefined
-            : mapRelative(template, token.line, token.column);
+  for (const document of documents) {
+    const combined = documentWithTransitiveFragments(
+      document.definitions,
+      fragments,
+    );
+    const prepared = prepareClientDirectives(
+      schema,
+      combined,
+      policy.clientDirectives,
+    );
 
+    for (const skipped of prepared.skipped) {
+      const template = templateForNode(bySource, skipped.node, document.template);
+      const location = locationForNode(template, skipped.node);
+      diagnostics.push({
+        code: "CLIENT_DIRECTIVE_FIELD",
+        severity: policySeverity("warn", policy.failOnWarnings),
+        message:
+          `Field "${skipped.node.name.value}" is annotated with @${skipped.directive} ` +
+          `but is not defined in the server or client schema; ` +
+          `skipping validation of its subtree.`,
+        source: sourceName,
+        file: template.displayFile,
+        ...(location === undefined
+          ? {}
+          : { line: location.line, column: location.column }),
+      });
+    }
+
+    const operations = prepared.document.definitions.filter(
+      (definition): definition is OperationDefinitionNode =>
+        definition.kind === Kind.OPERATION_DEFINITION,
+    );
+    if (policy.requireNamedOperations) {
+      for (const operation of operations) {
+        if (operation.name !== undefined) {
+          continue;
+        }
+        const template = templateForNode(bySource, operation, document.template);
+        const location = locationForNode(template, operation);
+        diagnostics.push({
+          code: "INVALID_OPERATION",
+          severity: "error",
+          message:
+            "Anonymous operations are not allowed because " +
+            "validation.requireNamedOperations is enabled. " +
+            'Give the operation a name (for example, "query MyQuery { ... }").',
+          source: sourceName,
+          file: template.displayFile,
+          ...(location === undefined
+            ? {}
+            : { line: location.line, column: location.column }),
+        });
+      }
+    } else if (policy.loneAnonymousOperation !== "off") {
+      const severity = policySeverity(
+        policy.loneAnonymousOperation,
+        policy.failOnWarnings,
+      );
+      for (const error of validateGraphQL(schema, prepared.document, [
+        LoneAnonymousOperationRule,
+      ])) {
+        diagnostics.push(
+          ...validationErrorDiagnostics(
+            sourceName,
+            error,
+            document.template,
+            bySource,
+            severity,
+          ),
+        );
+      }
+    }
+
+    for (const error of validateGraphQL(schema, prepared.document, rules)) {
+      diagnostics.push(
+        ...validationErrorDiagnostics(
+          sourceName,
+          error,
+          document.template,
+          bySource,
+          "error",
+        ),
+      );
+    }
+  }
+
+  return dedupeDiagnostics(diagnostics);
+}
+
+function unusedFragmentDiagnostics(
+  sourceName: string,
+  templates: readonly PluckedTemplate[],
+  documents: readonly ParsedDocument[],
+  policy: ValidationPolicy,
+): Diagnostic[] {
+  if (policy.noUnusedFragments === "off") {
+    return [];
+  }
+  const referenced = referencedFragmentNames(templates);
+  const severity = policySeverity(
+    policy.noUnusedFragments,
+    policy.failOnWarnings,
+  );
+  const diagnostics: Diagnostic[] = [];
+  for (const [name, entry] of collectFragmentDefinitions(documents)) {
+    if (referenced.has(name)) {
+      continue;
+    }
+    const location = locationForNode(entry.template, entry.definition.name);
     diagnostics.push({
       code: "INVALID_OPERATION",
-      severity: "error",
-      message: error.message,
+      severity,
+      message: `Fragment "${name}" is never used.`,
       source: sourceName,
-      ...(template === undefined ? {} : { file: template.displayFile }),
-      ...(location === undefined ? {} : { line: location.line, column: location.column }),
+      file: entry.template.displayFile,
+      ...(location === undefined
+        ? {}
+        : { line: location.line, column: location.column }),
     });
+  }
+  return diagnostics;
+}
+
+function rawAnonymousOperationDiagnostics(
+  sourceName: string,
+  templates: readonly PluckedTemplate[],
+): Diagnostic[] {
+  const diagnostics: Diagnostic[] = [];
+  const pattern = /\b(?:query|mutation|subscription)\s*[({]/g;
+  for (const template of templates) {
+    const body = maskGraphQLCommentsAndStrings(template.body);
+    for (const match of body.matchAll(pattern)) {
+      if (match.index === undefined) {
+        continue;
+      }
+      const location = locationInBody(template, template.body, match.index);
+      diagnostics.push({
+        code: "INVALID_OPERATION",
+        severity: "error",
+        message:
+          "Anonymous operations are not allowed because " +
+          "validation.requireNamedOperations is enabled. " +
+          'Give the operation a name (for example, "query MyQuery { ... }").',
+        source: sourceName,
+        file: template.displayFile,
+        line: location.line,
+        column: location.column,
+      });
+    }
   }
   return diagnostics;
 }
@@ -350,6 +1079,56 @@ async function validateSource(
     };
   }
 
+  const policy: ValidationPolicy = {
+    noUnusedFragments: resolveValidationPolicy(
+      validation?.rules?.noUnusedFragments,
+      DEFAULT_VALIDATION_RULES.noUnusedFragments,
+    ),
+    loneAnonymousOperation: resolveValidationPolicy(
+      validation?.rules?.loneAnonymousOperation,
+      DEFAULT_VALIDATION_RULES.loneAnonymousOperation,
+    ),
+    uniqueOperationNames: resolveValidationPolicy(
+      validation?.rules?.uniqueOperationNames,
+      DEFAULT_VALIDATION_RULES.uniqueOperationNames,
+    ),
+    requireNamedOperations: validation?.requireNamedOperations ?? false,
+    clientDirectives: new Set(validation?.clientDirectives ?? ["client"]),
+    failOnWarnings: validation?.failOnWarnings ?? false,
+  };
+
+  const clientSchema = await loadClientSchema(sourceName, validation, configDir);
+  if (clientSchema.diagnostics.length > 0) {
+    diagnostics.push(...clientSchema.diagnostics);
+    return {
+      source: sourceName,
+      ok: false,
+      sdlPath: sdlDisplayPath,
+      documentCount: 0,
+      diagnostics,
+    };
+  }
+  if (clientSchema.document !== null) {
+    const extended = extendSchemaWithClient(
+      sourceName,
+      schema,
+      clientSchema.document,
+      validation,
+      configDir,
+    );
+    diagnostics.push(...extended.diagnostics);
+    if (extended.diagnostics.length > 0) {
+      return {
+        source: sourceName,
+        ok: false,
+        sdlPath: sdlDisplayPath,
+        documentCount: 0,
+        diagnostics,
+      };
+    }
+    schema = extended.schema;
+  }
+
   const plucked = await pluckDocuments(sourceName, sourceConfig, {
     configDir,
     ...(validation?.tagNames === undefined
@@ -358,6 +1137,9 @@ async function validateSource(
     ...(validation?.failOnWarnings === undefined
       ? {}
       : { failOnWarnings: validation.failOnWarnings }),
+    ...(validation?.fragmentAliases === undefined
+      ? {}
+      : { fragmentAliases: validation.fragmentAliases }),
   });
 
   diagnostics.push(
@@ -367,12 +1149,14 @@ async function validateSource(
   );
 
   const documents: ParsedDocument[] = [];
+  const occurrences: NameOccurrence[] = [];
   let hasSyntaxErrors = false;
   for (const template of plucked.templates) {
     // A template with an unresolvable interpolation cannot be parsed as a
     // complete operation without inventing tokens. It still gets the dynamic
     // interpolation diagnostic, but it is excluded from schema validation.
     if (template.dynamic) {
+      occurrences.push(...rawNameOccurrences(template));
       continue;
     }
     const source = new Source(
@@ -381,11 +1165,13 @@ async function validateSource(
     );
     try {
       const document = parse(source);
-      documents.push({
+      const parsed: ParsedDocument = {
         source,
         template,
         definitions: document.definitions,
-      });
+      };
+      documents.push(parsed);
+      occurrences.push(...parsedNameOccurrences(parsed));
     } catch (error) {
       hasSyntaxErrors = true;
       const syntaxError = error instanceof GraphQLError ? error : undefined;
@@ -408,11 +1194,30 @@ async function validateSource(
     }
   }
 
+  if (policy.requireNamedOperations) {
+    diagnostics.push(
+      ...rawAnonymousOperationDiagnostics(
+        sourceName,
+        plucked.templates.filter((template) => template.dynamic),
+      ),
+    );
+  }
+
   // A syntax error already fails the source; validating the remaining blocks
   // would only add cascading UnknownFragment diagnostics.
   if (!hasSyntaxErrors) {
-    diagnostics.push(...duplicateNameDiagnostics(sourceName, documents));
-    diagnostics.push(...validationDiagnostics(sourceName, schema, documents));
+    diagnostics.push(...duplicateNameDiagnostics(sourceName, occurrences, policy));
+    diagnostics.push(
+      ...validationDiagnostics(sourceName, schema, documents, policy),
+    );
+    diagnostics.push(
+      ...unusedFragmentDiagnostics(
+        sourceName,
+        plucked.templates,
+        documents,
+        policy,
+      ),
+    );
   }
 
   const exitCode = computeExitCode(diagnostics);

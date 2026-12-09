@@ -14,6 +14,8 @@ const DEFAULT_HINTS: Partial<Record<Diagnostic["code"], string>> = {
   DUPLICATE_FRAGMENT: "Rename one of the duplicate fragments.",
   DYNAMIC_INTERPOLATION:
     "Annotate the interpolation with `# sdl-bridge-ignore` if it is intentional.",
+  CLIENT_DIRECTIVE_FIELD:
+    "Declare client-only fields in validation.clientSchema or ignore this warning.",
 };
 
 function compareDiagnostics(left: Diagnostic, right: Diagnostic): number {
