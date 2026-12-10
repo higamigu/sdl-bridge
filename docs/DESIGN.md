@@ -73,6 +73,15 @@ The wire contract is framework-agnostic so future Python plugins (`ariadne`, `gr
 4. Replace `\r\n` and `\r` with `\n`, strip trailing whitespace/newlines at EOF, append exactly one trailing `\n`, and encode as UTF-8 without BOM.
 5. Compute `hash = hashlib.sha256(canonical_bytes).hexdigest()` (64-character lowercase hex).
 
+Adapters may supply framework-printed SDL (Strawberry sets `AdapterResult.sdl`
+from `str(schema)`). When that SDL carries applied directives the core schema
+does not retain, core merges them — along with any missing directive/type
+definitions — into a deterministic AST before sorting and hashing, so `@oneOf`
+and federation `@key` / `@link` applications survive canonicalization. With no
+new applications, canonicalization stays on the core path and hashes are
+unchanged. The supported printer range starts at graphql-core 3.3
+(`graphql-core>=3.3.0`), alongside `strawberry-graphql>=0.328.0`.
+
 ### 3.2 Network Safety Defaults
 
 - **Default bind:** `127.0.0.1:4099`.
@@ -216,7 +225,7 @@ version = "0.1.0"
 description = "Dev-only automatic GraphQL SDL server, exporter, and schema guard with pluggable framework adapters"
 requires-python = ">=3.10"
 dependencies = [
-  "graphql-core>=3.2.0,<4",
+  "graphql-core>=3.3.0,<4",
   "watchfiles>=0.24.0",
   "click>=8.1.0",
   "starlette>=0.38.0",
@@ -225,12 +234,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-strawberry = ["strawberry-graphql>=0.200.0"]
+strawberry = ["strawberry-graphql>=0.328.0"]
 dev = [
   "pytest>=8.0.0",
   "pytest-asyncio>=0.24.0",
   "httpx>=0.27.0",
-  "strawberry-graphql>=0.200.0",
+  "strawberry-graphql>=0.328.0",
 ]
 
 [project.scripts]
@@ -256,6 +265,7 @@ class AdapterResult:
     schema: GraphQLSchema
     adapter_name: str
     adapter_version: str | None = None
+    sdl: str | None = None  # Framework-printed SDL, when available
 
 
 class SchemaAdapter(Protocol):
@@ -275,6 +285,11 @@ class SchemaAdapter(Protocol):
         """Convert target_obj into a standard graphql-core GraphQLSchema."""
         ...
 ```
+
+`sdl` carries framework-printed SDL so core can recover applied directives that
+the `GraphQLSchema` object drops: `StrawberryAdapter` populates it from
+`str(schema)` (including the resilient `build_schema` fallback path), while the
+`graphql_core` adapter leaves it unset.
 
 #### Adapter Registry & Resolution Rules (`sdl_bridge.adapters.registry`)
 
@@ -532,6 +547,12 @@ export function defineConfig(config: SdlBridgeConfig): SdlBridgeConfig {
   return config;
 }
 ```
+
+When `validation.clientSchema` is set, its resolved pointer joins the
+`@graphql-codegen/cli` `schema` array alongside the server snapshot, and its
+contents are part of `inputsHash`. Client-only fields and Apollo client
+directives therefore generate types, and editing the client schema triggers
+regeneration (surfaced as `STALE_ARTIFACT` by `check --artifacts`).
 
 #### Example Multi-Source Frontend Config (`sdl-bridge.config.ts`)
 
@@ -882,3 +903,7 @@ The following refinements were incorporated across `v0.1.x` and `v0.2.0` based o
    - Under `stalePolicy: "strict"`, live v1 HTTP endpoints must also report `/v1/health` `status: "ready"` (failing with exit `4` if `"error"` even when a last-known-good SDL is cached).
    - `sdl-bridge check --offline` is provided as an explicit shorthand for `--stale-policy off`.
    - Multi-root Strawberry apps (e.g. auth + public schemas) are supported via a combined dev-only target using `strawberry.tools.merge_types` (see `examples/polyrepo-backend-strawberry/app/graphql/combined.py`).
+6. **Client Schema in Codegen & Inputs:**
+   - `validation.clientSchema` joins the codegen `schema` array next to the server snapshot so client-only fields and Apollo directives generate types.
+   - Its contents are part of `inputsHash`, so `check --artifacts` detects client-schema drift until `sync` regenerates.
+   - Strawberry canonicalization preserves applied directives (`@oneOf`, federation `@key` / `@link`) and input/argument deprecations; the printer range is pinned to graphql-core 3.3+ / Strawberry 0.328+ and exercised by a floor/latest CI matrix.

@@ -229,6 +229,31 @@ export default defineConfig({
 | `clientSchema` | unset | Inline SDL or a config-relative `.graphql` path declaring client-only fields so `@client` selections do not fail validation. |
 | `fragmentAliases` | `{}` | Explicit interpolation-expression → fragment-name fallback when static analysis cannot resolve a spread (for example a fragment object imported from another module). Object-property fragment maps are resolved automatically. |
 
+### Apollo Client Directives
+
+Standard Apollo Client documents use directives such as `@connection`,
+`@nonreactive`, `@export`, `@unmask`, and `@defer`. Declare them through
+`validation.clientSchema` so offline validation accepts them:
+
+```graphql
+directive @connection(key: String!, filter: [String!]) on FIELD
+directive @nonreactive on FIELD | FRAGMENT_SPREAD
+directive @export(as: String!) on FIELD
+directive @unmask(mode: String!) on FRAGMENT_SPREAD
+directive @defer(if: Boolean, label: String) on FRAGMENT_SPREAD | INLINE_FRAGMENT
+
+extend type Product {
+  isFav: Boolean!
+}
+```
+
+`clientSchema` is also passed to `@graphql-codegen/cli` and included in
+`inputsHash`, so client-only fields and directives generate types and trigger
+regeneration when the client schema changes.
+
+`@defer` is a server capability. If your Strawberry backend enables it, keep
+`@defer` in the backend SDL instead of masking it client-side.
+
 `sync` also records an `inputsHash` over documents and codegen configuration, so
 editing an operation regenerates codegen output even when the backend SDL hash is
 unchanged. Use `check --artifacts` to verify that freshness without writing files.

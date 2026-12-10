@@ -21,6 +21,7 @@ export default defineConfig({
   validation: {
     requireNamedOperations: false,
     clientDirectives: ["client"],
+    clientSchema: "src/graphql/client-schema.graphql",
     rules: {
       noUnusedFragments: "warn",
       loneAnonymousOperation: "error",
@@ -49,6 +50,8 @@ export default defineConfig({
   },
 });
 ```
+
+`validation.clientSchema` is shared by `validate`, `sync`, and `check`, so client-only fields and Apollo client directives resolve consistently across offline validation, codegen, and guard runs.
 
 ## Programmatic API
 
