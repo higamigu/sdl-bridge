@@ -32,6 +32,7 @@ import {
 } from "../config.js";
 import { ConfigError } from "../errors.js";
 import { CACHE_DIRECTORY } from "../pipeline/runner.js";
+import { isInlineClientSdl } from "./client-schema.js";
 import {
   computeExitCode,
   errorMessage,
@@ -245,19 +246,6 @@ function schemaDiagnostics(
       hint: "Regenerate the local SDL with: npx sdl-bridge sync",
     },
   ];
-}
-
-function isInlineClientSdl(value: string): boolean {
-  const trimmed = value.trim();
-  if (/\.(graphql|gql)$/i.test(trimmed)) {
-    return false;
-  }
-  return (
-    trimmed.includes("\n") ||
-    /^(#|extend\s|(type|interface|union|enum|input|scalar|schema|directive)\s)/.test(
-      trimmed,
-    )
-  );
 }
 
 interface ClientSchemaResult {

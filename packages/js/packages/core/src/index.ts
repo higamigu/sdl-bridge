@@ -14,6 +14,7 @@ export * from "./pipeline/codegen.js";
 export * from "./pipeline/custom.js";
 export * from "./pipeline/inputs.js";
 export * from "./pipeline/runner.js";
+export * from "./validator/client-schema.js";
 export * from "./validator/diagnostics.js";
 export * from "./validator/pluck.js";
 export * from "./validator/validate.js";

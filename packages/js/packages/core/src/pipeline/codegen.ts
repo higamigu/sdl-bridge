@@ -46,6 +46,8 @@ export interface CodegenRunOptions {
   config: CodegenOutputConfig;
   /** Absolute path to the resolved/canonical SDL snapshot. */
   schemaPath: string;
+  /** Inline SDL or absolute client-schema path merged into the codegen schema. */
+  clientSchema?: string;
   /** Source document globs, injected for inline (non-configFile) generation. */
   documents?: string[];
   logger?: Logger;
@@ -191,7 +193,10 @@ export async function generateCodegen(
 
   // These cannot be overridden: codegen must run in memory against the staged
   // snapshot produced by this pipeline.
-  config.schema = schemaPath;
+  config.schema =
+    options.clientSchema === undefined
+      ? schemaPath
+      : [schemaPath, options.clientSchema];
   config.watch = false;
 
   if (config.cwd === undefined) {

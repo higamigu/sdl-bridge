@@ -196,6 +196,61 @@ describe("runCodegen", () => {
     expect(seen[0]?.watch).toBe(false);
   });
 
+  it("passes an inline clientSchema to codegen as a second schema", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const cli = createFakeCli({
+      generate: async (config) => {
+        calls.push(config);
+        return [{ filename: "generated/fake.ts", content: "export {};\n" }];
+      },
+    });
+    const clientSchema = "extend type Query { isFav: Boolean! }";
+
+    await runCodegen({
+      sourceName: "core",
+      configDir: directory,
+      config: { generates: { "generated/fake.ts": { plugins: ["typescript"] } } },
+      schemaPath: path.join(directory, "schema.graphql"),
+      clientSchema,
+      dependencies: {
+        importCodegen: async () => cli,
+        writeFile: async () => undefined,
+      },
+    });
+
+    expect(calls[0]?.schema).toEqual([
+      path.join(directory, "schema.graphql"),
+      clientSchema,
+    ]);
+  });
+
+  it("generates client fields declared by clientSchema", async () => {
+    await linkNodeModules(directory);
+    await fs.writeFile(
+      path.join(directory, "src/client.graphql"),
+      "query ClientHello { hello isFav @client }\n",
+    );
+
+    const artifacts = await runCodegen({
+      sourceName: "core",
+      configDir: directory,
+      config: {
+        generates: {
+          "generated/types.ts": {
+            plugins: ["typescript", "typescript-operations"],
+          },
+        },
+      },
+      schemaPath: path.join(directory, "schema.graphql"),
+      documents: ["src/**/*.graphql"],
+      clientSchema: "extend type Query { isFav: Boolean! }",
+    });
+
+    const content = await fs.readFile(artifacts[0]!.path, "utf8");
+    expect(content).toContain("isFav");
+    expect(content).toContain("ClientHelloQuery");
+  });
+
   it("reports the install hint when the optional peer dependency is missing", async () => {
     const promise = runCodegen({
       sourceName: "core",
