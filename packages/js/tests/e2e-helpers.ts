@@ -320,7 +320,11 @@ export async function runProcess(
 }
 
 export async function assertPythonAvailable(): Promise<void> {
-  if (!existsSync(PYTHON_BIN)) {
+  const looksLikePath =
+    path.isAbsolute(PYTHON_BIN) ||
+    PYTHON_BIN.includes(path.sep) ||
+    (path.sep === "\\" && PYTHON_BIN.includes("/"));
+  if (looksLikePath && !existsSync(PYTHON_BIN)) {
     throw new Error(
       `E2E Python interpreter not found at ${PYTHON_BIN}.\n` +
         `Create it with:\n` +
