@@ -393,8 +393,25 @@ def _strip_descriptions_before_extend(sdl: str) -> str:
         token = lexer.advance()
 
     removals: list[tuple[int, int]] = []
+    brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
     for index, token in enumerate(tokens):
+        if token.kind == TokenKind.BRACE_L:
+            brace_depth += 1
+        elif token.kind == TokenKind.BRACE_R:
+            brace_depth = max(0, brace_depth - 1)
+        elif token.kind == TokenKind.PAREN_L:
+            paren_depth += 1
+        elif token.kind == TokenKind.PAREN_R:
+            paren_depth = max(0, paren_depth - 1)
+        elif token.kind == TokenKind.BRACKET_L:
+            bracket_depth += 1
+        elif token.kind == TokenKind.BRACKET_R:
+            bracket_depth = max(0, bracket_depth - 1)
         if token.kind not in (TokenKind.STRING, TokenKind.BLOCK_STRING):
+            continue
+        if brace_depth != 0 or paren_depth != 0 or bracket_depth != 0:
             continue
         following = index + 1
         while following < len(tokens) and tokens[following].kind == TokenKind.COMMENT:
@@ -402,12 +419,6 @@ def _strip_descriptions_before_extend(sdl: str) -> str:
         if following >= len(tokens) or tokens[following].kind != TokenKind.NAME:
             continue
         if tokens[following].value != "extend":
-            continue
-        preceding = index - 1
-        while preceding >= 0 and tokens[preceding].kind == TokenKind.COMMENT:
-            preceding -= 1
-        previous_kind = tokens[preceding].kind if preceding >= 0 else TokenKind.SOF
-        if previous_kind not in (TokenKind.SOF, TokenKind.BRACE_R):
             continue
         removals.append((token.start, token.end))
 
@@ -530,7 +541,7 @@ def _merge_applied_directives(
 
     # A directive applied several times on one node requires a repeatable
     # definition; framework printers often omit that flag.
-    definitions = _promote_repeatable(definitions, _repeated_directive_names(printed))
+    definitions = _promote_repeatable(definitions, _repeated_directive_names(definitions))
 
     if sort_schema:
         definitions = [

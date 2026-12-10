@@ -391,3 +391,51 @@ def test_write_atomic_cleans_up_and_raises_after_exhausting_retries(
 
     assert not target.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_strip_descriptions_before_extend_after_scalar_and_directive() -> None:
+    core_schema = build_schema(
+        """
+        directive @tag(name: String!) on OBJECT
+        scalar _Any
+
+        type Query {
+          item: Item
+        }
+
+        \"\"\"External item\"\"\"
+        type Item {
+          id: ID!
+          \"\"\"Field named extend\"\"\"
+          extend: String
+        }
+        """
+    )
+    framework_sdl = """
+        directive @tag(name: String!) on OBJECT
+        scalar _Any
+
+        \"\"\"External item\"\"\"
+        extend type Item @tag(name: "a") {
+          id: ID!
+          \"\"\"Field named extend\"\"\"
+          extend: String
+        }
+
+        \"\"\"Second orphan\"\"\"
+        extend type Item @tag(name: "b") {
+          extra: String
+        }
+
+        type Query {
+          item: Item
+        }
+    """
+
+    result = canonicalize_schema(core_schema, sdl=framework_sdl)
+    rebuilt = build_schema(result.sdl)
+
+    assert validate_schema(rebuilt) == []
+    assert "directive @tag(name: String!) repeatable on OBJECT" in result.sdl
+    assert '"""Field named extend"""' in result.sdl
+
