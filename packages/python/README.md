@@ -5,7 +5,8 @@ Dev-only GraphQL SDL server, exporter, and schema guard for Python backends with
 - **Zero production footprint:** Strict dev dependency—never imported by production application code.
 - **Pluggable adapters:** Built-in `graphql_core` and optional `sdl-bridge[strawberry]` (`entry_points` under `sdl_bridge.adapters`).
 - **Subprocess-isolated reloads:** Fresh worker subprocess on every file change (`watchfiles`), retaining last-known-good SDL on syntax errors.
-- **Core-owned canonicalization:** Lexicographic sorting, LF normalization, UTF-8 without BOM, and deterministic SHA-256 hashing. Strawberry exports preserve `@oneOf`, federation `@key`/`@link`, `@specifiedBy`, and deprecations; supported versions are graphql-core 3.3+ (`graphql-core>=3.3.0`) and Strawberry 0.328+ (`strawberry-graphql>=0.328.0`).
+- **Core-owned canonicalization:** Lexicographic sorting, LF normalization, UTF-8 without BOM, and deterministic SHA-256 hashing.
+- **Strawberry fidelity:** Exports preserve `@oneOf`, federation `@key`/`@link`, `@specifiedBy`, and deprecations.
 - **Loopback-only by default:** Binds to `127.0.0.1:4099` and refuses non-loopback hosts unless `--allow-remote` is passed.
 
 ---
@@ -19,6 +20,9 @@ pip install "sdl-bridge[strawberry]"
 # Core only (raw graphql-core GraphQLSchema or third-party adapters)
 pip install sdl-bridge
 ```
+
+Requires Python 3.10+, graphql-core 3.3+, and (for the Strawberry extra)
+Strawberry 0.328+.
 
 ## Configuration (`pyproject.toml`)
 
