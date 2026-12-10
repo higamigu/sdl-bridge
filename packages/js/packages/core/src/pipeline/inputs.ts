@@ -178,7 +178,7 @@ export async function computeInputsHash(
     options.clientSchema === undefined
       ? undefined
       : inlineClientSchema
-        ? options.clientSchema
+        ? options.clientSchema.replaceAll("\r\n", "\n")
         : await readConfigFile(configDir, options.clientSchema);
 
   const ignorePaths = [

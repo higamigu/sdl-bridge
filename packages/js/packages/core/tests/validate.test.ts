@@ -816,6 +816,39 @@ describe("validator/validate", () => {
     ).toBe(false);
   });
 
+  it("rejects two keys in a @oneOf input (F1)", async () => {
+    await write(
+      "generated/schema.graphql",
+      [
+        "directive @oneOf on INPUT_OBJECT",
+        "input ProductBy @oneOf { id: ID slug: String }",
+        "type Query { product(by: ProductBy!): String }",
+        "",
+      ].join("\n"),
+    );
+    await write(
+      "src/one-of.graphql",
+      'query { product(by: { id: "1", slug: "x" }) }\n',
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/**/*.graphql"])),
+      { configDir: directory },
+    );
+
+    expect(report.exitCode).toBe(1);
+    const diagnostic = report.diagnostics.find(
+      (item) =>
+        item.code === "INVALID_OPERATION" &&
+        item.message.includes("must specify exactly one key"),
+    );
+    expect(diagnostic).toMatchObject({
+      source: "core",
+      file: "src/one-of.graphql",
+      severity: "error",
+    });
+  });
+
   it("accepts clientSchema definitions for existing server types (SB-06)", async () => {
     await writeSchema();
     await write(

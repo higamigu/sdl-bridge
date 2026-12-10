@@ -314,6 +314,104 @@ describe("BridgeCoordinator", () => {
     }
   }, 30_000);
 
+  it("regenerates codegen when a file-backed clientSchema changes", async () => {
+    const sdl = "type Query {\n  hello: String!\n}\n";
+    const hash = hashBytes(sdl);
+    const server = await startHttpServer((request, response) => {
+      if (request.url !== "/schema.graphql") {
+        response.writeHead(404);
+        response.end();
+        return;
+      }
+      const etag = `"sha256-${hash}"`;
+      if (request.headers["if-none-match"] === etag) {
+        response.writeHead(304, { ETag: etag });
+        response.end();
+        return;
+      }
+      response.writeHead(200, {
+        "Content-Type": "text/plain; charset=utf-8",
+        ETag: etag,
+      });
+      response.end(sdl);
+    });
+
+    const clientSchemaPath = path.join(directory, "schema/client.graphql");
+    await fs.mkdir(path.dirname(clientSchemaPath), { recursive: true });
+    await fs.writeFile(clientSchemaPath, "directive @oneOf on INPUT_OBJECT\n");
+
+    const coordinator = coordinatorFor(
+      {
+        ...configFor({
+          core: {
+            source: {
+              type: "http",
+              url: `${server.url}/schema.graphql`,
+              pollIntervalMs: 60_000,
+            },
+            // No documents: the client schema alone must keep the watcher alive.
+            documents: [],
+            outputs: {
+              sdl: { path: "generated/schema.graphql" },
+              codegen: { generates: { "generated/types.ts": {} } },
+            },
+          },
+        }),
+        validation: { clientSchema: "schema/client.graphql" },
+      },
+      {
+        runnerDependencies: {
+          codegen: {
+            importCodegen: async () => ({
+              generate: async () => [
+                {
+                  filename: "generated/types.ts",
+                  content: `// ${await fs.readFile(clientSchemaPath, "utf8")}`,
+                },
+              ],
+            }),
+          },
+        },
+      },
+    );
+
+    try {
+      await coordinator.start();
+      const generatedPath = path.join(directory, "generated/types.ts");
+      await waitFor(async () => {
+        try {
+          return (await fs.readFile(generatedPath, "utf8")).includes("@oneOf");
+        } catch {
+          return false;
+        }
+      });
+      const requestsAfterStart = server.requests.length;
+
+      await fs.writeFile(
+        clientSchemaPath,
+        "directive @twoOf on INPUT_OBJECT\n",
+      );
+      await waitFor(
+        async () => {
+          try {
+            return (await fs.readFile(generatedPath, "utf8")).includes("@twoOf");
+          } catch {
+            return false;
+          }
+        },
+        {
+          timeoutMs: 10_000,
+          message: "client schema watcher did not regenerate types",
+        },
+      );
+      // Regeneration used the cached local SDL, not a new backend fetch.
+      expect(server.requests).toHaveLength(requestsAfterStart);
+    } finally {
+      await coordinator.stop();
+      await server.close();
+    }
+  }, 30_000);
+
   it("validates selected source names", async () => {
     const coordinator = coordinatorFor(
       configFor({

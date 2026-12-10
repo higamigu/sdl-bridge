@@ -1169,8 +1169,7 @@ async function validateSource(
   const excludePaths: string[] = [];
   if (
     validation?.clientSchema !== undefined &&
-    !validation.clientSchema.includes("\n") &&
-    !validation.clientSchema.includes("{")
+    !isInlineClientSdl(validation.clientSchema)
   ) {
     excludePaths.push(path.resolve(configDir, validation.clientSchema));
   }

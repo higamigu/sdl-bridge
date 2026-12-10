@@ -20,6 +20,10 @@ import {
   type SourceRunnerDependencies,
   type SyncResult,
 } from "./pipeline/runner.js";
+import {
+  isInlineClientSdl,
+  resolveClientSchemaPointer,
+} from "./validator/client-schema.js";
 import { generatedOutputPaths } from "./validator/pluck.js";
 
 export interface BridgeCoordinatorOptions {
@@ -391,11 +395,27 @@ export class BridgeCoordinator {
     sourceConfig: SourceConfig,
     runner: SourceRunner,
   ): Promise<void> {
-    if (
-      sourceConfig.outputs.codegen === undefined ||
-      sourceConfig.documents.length === 0
-    ) {
+    if (sourceConfig.outputs.codegen === undefined) {
       return;
+    }
+
+    // A file-backed client schema affects generated output too: watch it even
+    // when the source declares no document globs.
+    const clientSchema = resolveClientSchemaPointer(
+      this.config.validation,
+      this.configDir,
+    );
+    const clientSchemaPath =
+      clientSchema === undefined || isInlineClientSdl(clientSchema)
+        ? undefined
+        : clientSchema;
+    if (sourceConfig.documents.length === 0 && clientSchemaPath === undefined) {
+      return;
+    }
+
+    const patterns = [...sourceConfig.documents];
+    if (clientSchemaPath !== undefined) {
+      patterns.push(clientSchemaPath);
     }
 
     const ignorePaths = new Set<string>([
@@ -408,7 +428,7 @@ export class BridgeCoordinator {
 
     const watcher = new DocumentWatcher({
       configDir: this.configDir,
-      patterns: sourceConfig.documents,
+      patterns,
       ignorePaths: [...ignorePaths],
       ...(this.fileDebounceMs === undefined
         ? {}
