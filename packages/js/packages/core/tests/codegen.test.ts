@@ -224,6 +224,36 @@ describe("runCodegen", () => {
     ]);
   });
 
+  it("resolves a relative clientSchema against configDir when cwd is a subdirectory", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const cli = createFakeCli({
+      generate: async (config) => {
+        calls.push(config);
+        return [{ filename: "generated/fake.ts", content: "export {};\n" }];
+      },
+    });
+
+    await runCodegen({
+      sourceName: "core",
+      configDir: directory,
+      config: {
+        generates: { "generated/fake.ts": { plugins: ["typescript"] } },
+        options: { cwd: "nested" },
+      },
+      schemaPath: path.join(directory, "schema.graphql"),
+      clientSchema: "client.graphql",
+      dependencies: {
+        importCodegen: async () => cli,
+        writeFile: async () => undefined,
+      },
+    });
+
+    expect(calls[0]?.schema).toEqual([
+      path.join(directory, "schema.graphql"),
+      path.join(directory, "client.graphql"),
+    ]);
+  });
+
   it("generates client fields declared by clientSchema", async () => {
     await linkNodeModules(directory);
     await fs.writeFile(

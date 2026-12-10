@@ -5,6 +5,7 @@ import { PipelineError } from "../errors.js";
 import { hashArtifactText } from "../hash.js";
 import { toPosixRelative } from "../lockfile.js";
 import type { Logger } from "../logger.js";
+import { isInlineClientSdl } from "../validator/client-schema.js";
 
 /** A single file emitted by `@graphql-codegen/cli` when writing is disabled. */
 export interface CodegenEmittedFile {
@@ -46,7 +47,7 @@ export interface CodegenRunOptions {
   config: CodegenOutputConfig;
   /** Absolute path to the resolved/canonical SDL snapshot. */
   schemaPath: string;
-  /** Inline SDL or absolute client-schema path merged into the codegen schema. */
+  /** Inline SDL or client-schema path (absolute or config-relative) merged into the codegen schema. */
   clientSchema?: string;
   /** Source document globs, injected for inline (non-configFile) generation. */
   documents?: string[];
@@ -194,10 +195,14 @@ export async function generateCodegen(
 
   // These cannot be overridden: codegen must run in memory against the staged
   // snapshot produced by this pipeline.
-  config.schema =
+  const clientSchema =
     options.clientSchema === undefined
-      ? schemaPath
-      : [schemaPath, options.clientSchema];
+      ? undefined
+      : isInlineClientSdl(options.clientSchema)
+        ? options.clientSchema
+        : path.resolve(configDir, options.clientSchema);
+  config.schema =
+    clientSchema === undefined ? schemaPath : [schemaPath, clientSchema];
   config.watch = false;
 
   if (config.cwd === undefined) {

@@ -3,14 +3,14 @@ import type { ValidationConfig } from "../config.js";
 
 export function isInlineClientSdl(value: string): boolean {
   const trimmed = value.trim();
+  if (/[\r\n]/.test(trimmed)) {
+    return true;
+  }
   if (/\.(graphql|gql)$/i.test(trimmed)) {
     return false;
   }
-  return (
-    trimmed.includes("\n") ||
-    /^(#|extend\s|(type|interface|union|enum|input|scalar|schema|directive)\s)/.test(
-      trimmed,
-    )
+  return /^(#|"|extend\s|(type|interface|union|enum|input|scalar|schema|directive)\s|schema\s*\{)/.test(
+    trimmed,
   );
 }
 

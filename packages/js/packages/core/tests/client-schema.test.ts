@@ -12,6 +12,31 @@ describe("client schema resolution", () => {
     expect(isInlineClientSdl("src/graphql/client-schema.graphql")).toBe(false);
   });
 
+  it("treats multi-line SDL ending in a file-looking comment as inline SDL", () => {
+    expect(
+      isInlineClientSdl("type Local {\n  x: String\n}\n# see client.graphql"),
+    ).toBe(true);
+  });
+
+  it("detects CR-only newlines before the file-extension check", () => {
+    expect(
+      isInlineClientSdl("type Local {\r  x: String\r}\r# see client.graphql"),
+    ).toBe(true);
+  });
+
+  it("treats single-line SDL with a leading description as inline SDL", () => {
+    expect(isInlineClientSdl('"desc" type Local { x: String }')).toBe(true);
+    expect(isInlineClientSdl('"doc" extend type Query { a: Boolean }')).toBe(true);
+  });
+
+  it("treats single-line SDL with a leading block description as inline SDL", () => {
+    expect(isInlineClientSdl('"""desc""" type Local { x: String }')).toBe(true);
+  });
+
+  it("treats schema{...} without whitespace after schema as inline SDL", () => {
+    expect(isInlineClientSdl("schema{ query: Query }")).toBe(true);
+  });
+
   it("passes inline SDL through unchanged", () => {
     const clientSchema = "extend type Query { isFav: Boolean! }";
     expect(
