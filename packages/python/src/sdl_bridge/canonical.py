@@ -37,6 +37,9 @@ from graphql import (
     print_ast,
     print_schema,
 )
+from graphql.language import TokenKind
+from graphql.language.lexer import Lexer
+from graphql.language.source import Source
 
 
 @dataclass(frozen=True)
@@ -89,6 +92,14 @@ def _collect_directive_keys(document: DocumentNode) -> set[tuple[str, str, str, 
                         type_name,
                         f"{_node_name(field)}.{_node_name(argument)}",
                     )
+        if isinstance(definition, DirectiveDefinitionNode):
+            for argument in _children(definition, "arguments"):
+                add(
+                    argument,
+                    "directive_argument",
+                    f"directive:{type_name}",
+                    _node_name(argument),
+                )
         for value in _children(definition, "values"):
             add(value, "enum_value", type_name, _node_name(value))
 
@@ -113,6 +124,20 @@ def _sort_key(node: object) -> tuple[int, str]:
 
 def _sorted(nodes: Iterable[object]) -> tuple:
     return tuple(sorted(nodes, key=_sort_key))
+
+
+def _sorted_unique(nodes: Iterable[object]) -> tuple:
+    """Sort nodes by name/value, dropping exact name/value duplicates.
+
+    Strawberry can emit e.g. ``ENUM | ENUM`` for ``@cost``; a directive
+    definition must list each location only once to remain buildable.
+    """
+
+    unique: dict[str, object] = {}
+    for node in sorted(nodes, key=_sort_key):
+        key = _sort_key(node)[1]
+        unique.setdefault(key, node)
+    return tuple(unique.values())
 
 
 def _directive_sort_key(node: object) -> tuple[str, str]:
@@ -179,7 +204,7 @@ def _sort_definition(node: object) -> object:
         return _rebuild(
             node,
             arguments=_sorted(map(_sort_child, _children(node, "arguments"))),
-            locations=_sorted(_children(node, "locations")),
+            locations=_sorted_unique(_children(node, "locations")),
         )
     if isinstance(node, (SchemaDefinitionNode, SchemaExtensionNode)):
         operation_types = tuple(
@@ -278,6 +303,125 @@ def _extension_to_definition(
     return definition_class(**values)
 
 
+def _merge_extension_nodes(nodes: list) -> object:
+    """Fold several same-target type extensions into one extension node."""
+
+    base = nodes[0]
+    overrides: dict[str, object] = {}
+    for attribute in _MERGEABLE_CHILDREN:
+        if not hasattr(base, attribute):
+            continue
+        by_name: dict[str, object] = {}
+        order: list[str] = []
+        for node in nodes:
+            for child in _children(node, attribute):
+                name = _node_name(child)
+                if name not in by_name:
+                    order.append(name)
+                by_name[name] = child  # Later extensions take precedence.
+        overrides[attribute] = tuple(by_name[name] for name in order)
+    overrides["directives"] = _merge_directives(
+        (directive for node in nodes for directive in _children(node, "directives")),
+        (),
+    )
+    return _rebuild(base, **overrides)
+
+
+def _iter_nodes(node: object) -> Iterable[object]:
+    """Yield *node* and every AST node reachable from its fields."""
+
+    if isinstance(node, (tuple, list)):
+        for item in node:
+            yield from _iter_nodes(item)
+        return
+    if not hasattr(node, "keys"):
+        return
+    yield node
+    for key in node.keys:
+        child = getattr(node, key, None)
+        if isinstance(child, (tuple, list)) or hasattr(child, "keys"):
+            yield from _iter_nodes(child)
+
+
+def _repeated_directive_names(document: DocumentNode) -> set[str]:
+    """Directive names applied more than once on the same AST node."""
+
+    repeated: set[str] = set()
+    for node in _iter_nodes(document):
+        counts: dict[str, int] = {}
+        for directive in _children(node, "directives"):
+            name = _node_name(directive)
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+        repeated.update(name for name, count in counts.items() if count > 1)
+    return repeated
+
+
+def _promote_repeatable(
+    definitions: list[object], names: set[str]
+) -> list[object]:
+    """Mark directive definitions for names applied multiple times as repeatable."""
+
+    if not names:
+        return definitions
+    promoted: list[object] = []
+    for definition in definitions:
+        if (
+            isinstance(definition, DirectiveDefinitionNode)
+            and _node_name(definition) in names
+            and not definition.repeatable
+        ):
+            definition = _rebuild(definition, repeatable=True)
+        promoted.append(definition)
+    return promoted
+
+
+def _strip_descriptions_before_extend(sdl: str) -> str:
+    """Drop descriptions that Strawberry emits directly before ``extend``.
+
+    Descriptions are legal on definitions but not on extensions, so
+    ``graphql.parse`` rejects e.g. ``\"\"\"External user\"\"\"\\nextend type ...``.
+    Remove only standalone description tokens whose next non-comment token is
+    ``extend``; the real description is restored from the core definition.
+    """
+
+    lexer = Lexer(Source(sdl))
+    tokens: list = []
+    token = lexer.advance()
+    while token.kind != TokenKind.EOF:
+        tokens.append(token)
+        token = lexer.advance()
+
+    removals: list[tuple[int, int]] = []
+    for index, token in enumerate(tokens):
+        if token.kind not in (TokenKind.STRING, TokenKind.BLOCK_STRING):
+            continue
+        following = index + 1
+        while following < len(tokens) and tokens[following].kind == TokenKind.COMMENT:
+            following += 1
+        if following >= len(tokens) or tokens[following].kind != TokenKind.NAME:
+            continue
+        if tokens[following].value != "extend":
+            continue
+        preceding = index - 1
+        while preceding >= 0 and tokens[preceding].kind == TokenKind.COMMENT:
+            preceding -= 1
+        previous_kind = tokens[preceding].kind if preceding >= 0 else TokenKind.SOF
+        if previous_kind not in (TokenKind.SOF, TokenKind.BRACE_R):
+            continue
+        removals.append((token.start, token.end))
+
+    if not removals:
+        return sdl
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in removals:
+        pieces.append(sdl[cursor:start])
+        cursor = end
+    pieces.append(sdl[cursor:])
+    return "".join(pieces)
+
+
 def _definition_sort_key(node: object) -> tuple[int, str]:
     if isinstance(node, (SchemaDefinitionNode, SchemaExtensionNode)):
         return (0, "")
@@ -306,7 +450,7 @@ def _merge_applied_directives(
     if not core_sdl.strip():
         return None
 
-    printed = parse(sdl)
+    printed = parse(_strip_descriptions_before_extend(sdl))
     core = parse(core_sdl)
 
     printed_keys = _collect_directive_keys(printed)
@@ -322,34 +466,51 @@ def _merge_applied_directives(
                 (isinstance(definition, DirectiveDefinitionNode), name), definition
             )
 
-    definitions: list[object] = []
-    for definition in printed.definitions:
-        definition_class = next(
+    def extension_class(node: object) -> type | None:
+        return next(
             (
                 converted
                 for extension_type, converted in _EXTENSION_DEFINITIONS.items()
-                if isinstance(definition, extension_type)
+                if isinstance(node, extension_type)
             ),
             None,
         )
+
+    # Orphan extensions targeting the same type fold into a single definition
+    # instead of emitting several conflicting definitions of that type.
+    orphan_groups: dict[tuple[type, str], list] = {}
+    for definition in printed.definitions:
+        definition_class = extension_class(definition)
         if definition_class is None:
-            definitions.append(definition)
             continue
         name = _node_name(definition)
         has_base = any(
             isinstance(other, definition_class) and _node_name(other) == name
             for other in printed.definitions
         )
-        if has_base:
-            # A real base definition exists; leave the extension as-is so the
-            # schema remains buildable and the core base is skipped below.
+        if not has_base:
+            orphan_groups.setdefault((definition_class, name), []).append(definition)
+
+    definitions: list[object] = []
+    for definition in printed.definitions:
+        definition_class = extension_class(definition)
+        if definition_class is None:
             definitions.append(definition)
             continue
-        definitions.append(
-            _extension_to_definition(
-                definition, definition_class, core_definitions.get((False, name))
-            )
-        )
+        name = _node_name(definition)
+        group = orphan_groups.get((definition_class, name))
+        if group:
+            if definition is group[0]:
+                merged = _merge_extension_nodes(group)
+                definitions.append(
+                    _extension_to_definition(
+                        merged, definition_class, core_definitions.get((False, name))
+                    )
+                )
+            continue
+        # A real base definition exists; leave the extension as-is so the
+        # schema remains buildable and the core base is skipped below.
+        definitions.append(definition)
 
     seen = {
         (isinstance(definition, DirectiveDefinitionNode), _node_name(definition))
@@ -366,6 +527,10 @@ def _merge_applied_directives(
         definitions.append(definition)
         if name:
             seen.add(key)
+
+    # A directive applied several times on one node requires a repeatable
+    # definition; framework printers often omit that flag.
+    definitions = _promote_repeatable(definitions, _repeated_directive_names(printed))
 
     if sort_schema:
         definitions = [

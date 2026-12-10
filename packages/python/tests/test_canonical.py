@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 import pytest
-from graphql import build_schema
+from graphql import build_schema, validate_schema
 
 from sdl_bridge import canonical
 from sdl_bridge.canonical import canonicalize_schema, write_atomic
@@ -182,6 +182,136 @@ def test_canonicalize_builds_federation_extend_true_types() -> None:
 
     assert 'type ExtUser @key(fields: "id")' in canonical.sdl
     assert "extend type ExtUser" not in canonical.sdl
+    build_schema(canonical.sdl)
+
+
+def test_canonicalize_strawberry_federation_extend_with_description() -> None:
+    strawberry = pytest.importorskip("strawberry")
+    from sdl_bridge.adapters.strawberry import StrawberryAdapter
+
+    @strawberry.federation.type(keys=["id"], extend=True, description="External user")
+    class ExtUser:
+        id: strawberry.ID
+        name: str
+
+    @strawberry.type
+    class Query:
+        @strawberry.field
+        def user(self) -> ExtUser:
+            return ExtUser(id="1", name="x")
+
+    result = StrawberryAdapter().to_graphql_schema(
+        strawberry.federation.Schema(query=Query)
+    )
+    canonical = canonicalize_schema(result.schema, sdl=result.sdl)
+
+    assert 'type ExtUser @key(fields: "id")' in canonical.sdl
+    assert '"""External user"""\ntype ExtUser' in canonical.sdl
+    assert "extend type ExtUser" not in canonical.sdl
+    assert validate_schema(build_schema(canonical.sdl)) == []
+
+
+def test_canonicalize_deduplicates_directive_definition_locations() -> None:
+    schema = build_schema("type Query { field: String }")
+    sdl = '''
+    directive @cost(weight: Int!) on ARGUMENT_DEFINITION | ENUM | FIELD_DEFINITION | INPUT_FIELD_DEFINITION | OBJECT | SCALAR | ENUM
+
+    type Query {
+      field: String @cost(weight: 5)
+    }
+    '''
+
+    canonical = canonicalize_schema(schema, sdl=sdl)
+
+    cost_line = next(
+        line for line in canonical.sdl.splitlines() if "directive @cost" in line
+    )
+    assert cost_line.count("ENUM") == 1
+    build_schema(canonical.sdl)
+
+
+def test_canonicalize_promotes_multi_applied_directives_to_repeatable() -> None:
+    schema = build_schema(
+        """
+        directive @composeDirective(name: String!) on SCHEMA
+        directive @context(name: String!) on OBJECT | INTERFACE
+        type Query {
+          field: String
+        }
+        """
+    )
+    sdl = '''
+    directive @composeDirective(name: String!) on SCHEMA
+    directive @context(name: String!) on OBJECT | INTERFACE
+
+    schema @composeDirective(name: "@foo") @composeDirective(name: "@bar") {
+      query: Query
+    }
+
+    type Query @context(name: "a") @context(name: "b") {
+      field: String
+    }
+    '''
+
+    canonical = canonicalize_schema(schema, sdl=sdl)
+
+    assert "directive @composeDirective(name: String!) repeatable on SCHEMA" in (
+        canonical.sdl
+    )
+    assert "directive @context(name: String!) repeatable on " in canonical.sdl
+    build_schema(canonical.sdl)
+
+
+def test_canonicalize_folds_multiple_orphan_type_extensions() -> None:
+    schema = build_schema("type Query { field: String }")
+    sdl = '''
+    directive @key(fields: String!) repeatable on OBJECT
+
+    type Query {
+      field: String
+    }
+
+    extend type Foo @key(fields: "id") {
+      id: ID!
+    }
+
+    extend type Foo @key(fields: "sku") {
+      sku: String
+    }
+    '''
+
+    canonical = canonicalize_schema(schema, sdl=sdl)
+
+    assert canonical.sdl.count("type Foo ") == 1
+    assert 'type Foo @key(fields: "id") @key(fields: "sku")' in canonical.sdl
+    assert "extend type Foo" not in canonical.sdl
+    build_schema(canonical.sdl)
+
+
+def test_canonicalize_collects_directives_on_directive_definition_arguments() -> None:
+    schema = build_schema(
+        """
+        directive @tag(name: String!) repeatable on ARGUMENT_DEFINITION
+        directive @custom(arg: String) on FIELD_DEFINITION
+        type Query {
+          field(arg: String): String @deprecated(reason: "old")
+        }
+        """
+    )
+    sdl = '''
+    directive @tag(name: String!) repeatable on ARGUMENT_DEFINITION
+    directive @custom(arg: String @tag(name: "x")) on FIELD_DEFINITION
+
+    type Query {
+      field(arg: String): String @deprecated(reason: "old")
+    }
+    '''
+
+    canonical = canonicalize_schema(schema, sdl=sdl)
+
+    assert 'directive @custom(arg: String @tag(name: "x")) on FIELD_DEFINITION' in (
+        canonical.sdl
+    )
     build_schema(canonical.sdl)
 
 
