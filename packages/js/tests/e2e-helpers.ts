@@ -337,8 +337,11 @@ export async function assertPythonAvailable(): Promise<void> {
   });
   if (result.code !== 0) {
     // A bare SDL_BRIDGE_PYTHON command that is not on PATH fails at spawn
-    // with ENOENT (and a null exit code), not with an import error.
-    if (result.code === null && /ENOENT|not found/i.test(result.stderr)) {
+    // with ENOENT (null or negative libuv exit code), not with an import error.
+    if (
+      (result.code === null || result.code < 0) &&
+      /ENOENT|not found/i.test(result.stderr)
+    ) {
       throw new Error(
         `E2E Python interpreter not found: ${PYTHON_BIN}.\n` +
           `Create it with:\n` +
