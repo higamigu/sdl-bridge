@@ -48,6 +48,7 @@ async function linkNodeModules(): Promise<void> {
 function runnerFor(
   sourceConfig: SourceConfig,
   dependencies?: ConstructorParameters<typeof SourceRunner>[0]["dependencies"],
+  validation?: SdlBridgeConfig["validation"],
 ): SourceRunner {
   const lockfile = new LockfileManager({
     lockfilePath: path.join(directory, ".sdl-bridge.lock.json"),
@@ -58,6 +59,7 @@ function runnerFor(
     sourceConfig,
     configDir: directory,
     lockfile,
+    ...(validation === undefined ? {} : { validation }),
     ...(dependencies === undefined ? {} : { dependencies }),
   });
 }
@@ -328,4 +330,84 @@ describe("codegen freshness (SB-05)", () => {
       /^[a-f0-9]{64}$/,
     );
   });
+
+  it("regenerates codegen when only clientSchema changes, and check --artifacts sees it", async () => {
+    await linkNodeModules();
+    await write("schema.graphql", "type Query { product: Product! }\ntype Product { id: ID! }\n");
+    await write("schema/client.graphql", "extend type Product { isFav: Boolean! }\n");
+    await write(
+      "src/query.ts",
+      [
+        'import { gql } from "graphql-tag";',
+        "",
+        "export const Q = gql`",
+        "  query Product {",
+        "    product { id isFav @client }",
+        "  }",
+        "`;",
+        "",
+      ].join("\n"),
+    );
+
+    const sourceConfig: SourceConfig = {
+      source: { type: "file", path: "schema.graphql" },
+      documents: ["src/**/*.ts"],
+      outputs: {
+        sdl: { path: "generated/schema.graphql" },
+        codegen: {
+          generates: {
+            "generated/types.ts": {
+              plugins: ["typescript", "typescript-operations"],
+            },
+          },
+        },
+      },
+    };
+    const config: SdlBridgeConfig = {
+      stalePolicy: "off",
+      validation: { clientSchema: "schema/client.graphql" },
+      sources: { core: sourceConfig },
+    };
+    const runner = runnerFor(sourceConfig, undefined, config.validation);
+    const payload = payloadFor(
+      "type Query { product: Product! }\ntype Product { id: ID! }\n",
+    );
+
+    expect((await runner.sync(payload)).status).toBe("written");
+    const generated = await fs.readFile(
+      path.join(directory, "generated/types.ts"),
+      "utf8",
+    );
+    expect(generated).toContain("isFav");
+
+    const fresh = await check({
+      config,
+      configDir: directory,
+      artifacts: true,
+      stalePolicy: "off",
+    });
+    expect(fresh.exitCode).toBe(0);
+
+    await write("schema/client.graphql", "extend type Product { isFav: Boolean! note: String }\n");
+    const stale = await check({
+      config,
+      configDir: directory,
+      artifacts: true,
+      stalePolicy: "off",
+    });
+    expect(stale.exitCode).toBe(3);
+    expect(
+      stale.diagnostics.some((diagnostic) => diagnostic.code === "STALE_ARTIFACT"),
+    ).toBe(true);
+
+    expect((await runner.sync(payload)).status).toBe("written");
+    expect((await fs.readFile(path.join(directory, "generated/types.ts"), "utf8"))).toContain("note");
+    const recovered = await check({
+      config,
+      configDir: directory,
+      artifacts: true,
+      stalePolicy: "off",
+    });
+    expect(recovered.exitCode).toBe(0);
+  }, 30_000);
 });

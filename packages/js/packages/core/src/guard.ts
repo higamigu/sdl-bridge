@@ -41,6 +41,7 @@ import {
   generateCodegen,
   type CodegenDependencies,
 } from "./pipeline/codegen.js";
+import { resolveClientSchemaPointer } from "./validator/client-schema.js";
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 1500;
 export const DEFAULT_STALE_POLICY: StalePolicy = "if-reachable";
@@ -154,6 +155,7 @@ async function artifactFreshnessDiagnostics(
   sourceConfig: SourceConfig,
   configDir: string,
   entry: LockfileSourceEntry | undefined,
+  validation: SdlBridgeConfig["validation"],
   options: {
     codegenDependencies?: CodegenDependencies;
     logger?: Logger;
@@ -171,6 +173,8 @@ async function artifactFreshnessDiagnostics(
     return [];
   }
 
+  const clientSchema = resolveClientSchemaPointer(validation, configDir);
+
   let generated;
   try {
     generated = await generateCodegen({
@@ -178,6 +182,7 @@ async function artifactFreshnessDiagnostics(
       configDir,
       config: codegenConfig,
       schemaPath: sdlPath,
+      ...(clientSchema === undefined ? {} : { clientSchema }),
       documents: sourceConfig.documents,
       ...(options.logger === undefined ? {} : { logger: options.logger }),
       ...(options.codegenDependencies === undefined
@@ -592,6 +597,7 @@ export async function check(
           sourceConfig,
           configDir,
           entry,
+          options.config.validation,
           {
             ...(options.codegenDependencies === undefined
               ? {}

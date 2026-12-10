@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { atomicWriteFile, readFileIfExists } from "../atomic-fs.js";
-import type { SourceConfig } from "../config.js";
+import type { SourceConfig, ValidationConfig } from "../config.js";
 import { PipelineError } from "../errors.js";
 import { hashArtifactBytes, hashBytes } from "../hash.js";
 import {
@@ -11,6 +11,7 @@ import {
 } from "../lockfile.js";
 import type { Logger } from "../logger.js";
 import type { SchemaPayload } from "../connectors/http.js";
+import { resolveClientSchemaPointer } from "../validator/client-schema.js";
 import { runCodegen, type CodegenDependencies } from "./codegen.js";
 import { runCustomHook, type CustomDependencies } from "./custom.js";
 import { computeInputsHash } from "./inputs.js";
@@ -46,6 +47,7 @@ export interface SourceRunnerOptions {
   /** Override for the cache fallback directory (absolute or config-relative). */
   cacheDir?: string;
   logger?: Logger;
+  validation?: ValidationConfig;
   dependencies?: SourceRunnerDependencies;
 }
 
@@ -74,6 +76,7 @@ export class SourceRunner {
   private readonly configDir: string;
   private readonly lockfile: LockfileManager;
   private readonly logger: Logger | undefined;
+  private readonly validation: ValidationConfig | undefined;
   private readonly writeFile: NonNullable<SourceRunnerDependencies["atomicWrite"]>;
   private readonly readFile: NonNullable<SourceRunnerDependencies["readFile"]>;
   private readonly now: NonNullable<SourceRunnerDependencies["now"]>;
@@ -91,6 +94,7 @@ export class SourceRunner {
     this.configDir = path.resolve(options.configDir);
     this.lockfile = options.lockfile;
     this.logger = options.logger;
+    this.validation = options.validation;
     this.writeFile = options.dependencies?.atomicWrite ?? atomicWriteFile;
     this.readFile = options.dependencies?.readFile ?? readFileIfExists;
     this.now = options.dependencies?.now ?? (() => new Date());
@@ -190,7 +194,8 @@ export class SourceRunner {
   private async process(payload: SchemaPayload, force: boolean): Promise<SyncResult> {
     const bytes = payload.bytes;
     const hash = hashBytes(bytes);
-    const inputsHash = await this.computeInputsHash(hash);
+    const clientSchema = resolveClientSchemaPointer(this.validation, this.configDir);
+    const inputsHash = await this.computeInputsHash(hash, clientSchema);
 
     if (!force) {
       const entry = await this.lockfile.getSource(this.sourceName);
@@ -239,6 +244,7 @@ export class SourceRunner {
         configDir: this.configDir,
         config: codegenConfig,
         schemaPath: this.sdlPath,
+        ...(clientSchema === undefined ? {} : { clientSchema }),
         documents: this.sourceConfig.documents,
         ...(this.logger === undefined ? {} : { logger: this.logger }),
         ...(this.codegenDependencies === undefined
@@ -305,11 +311,18 @@ export class SourceRunner {
     };
   }
 
-  private async computeInputsHash(sdlHash: string): Promise<string> {
+  private async computeInputsHash(
+    sdlHash: string,
+    clientSchema: string | undefined = resolveClientSchemaPointer(
+      this.validation,
+      this.configDir,
+    ),
+  ): Promise<string> {
     return computeInputsHash({
       sourceConfig: this.sourceConfig,
       configDir: this.configDir,
       sdlHash,
+      ...(clientSchema === undefined ? {} : { clientSchema }),
       ignorePaths: [this.lockfile.lockfilePath, this.lockfile.lockPath],
     });
   }

@@ -4,6 +4,7 @@ import fg from "fast-glob";
 import type { SourceConfig } from "../config.js";
 import { hashArtifactBytes, hashUtf8 } from "../hash.js";
 import { normalizeToPosix, resolveAgainstConfigDir } from "../lockfile.js";
+import { isInlineClientSdl } from "../validator/client-schema.js";
 import {
   DISCOVERY_IGNORES,
   generatedOutputPaths,
@@ -20,6 +21,8 @@ export interface InputsHashOptions {
   sourceConfig: SourceConfig;
   configDir: string;
   sdlHash: string;
+  /** Inline SDL or absolute client-schema path. */
+  clientSchema?: string;
   /** Extra absolute paths that must never count as document inputs. */
   ignorePaths?: readonly string[];
 }
@@ -159,20 +162,42 @@ export async function computeInputsHash(
   const codegen = sourceConfig.outputs.codegen;
   const custom = sourceConfig.outputs.custom;
 
-  const documents = await collectDocumentInputs(
-    sourceConfig,
-    configDir,
-    options.ignorePaths,
-  );
   const configFileContents =
     codegen?.configFile === undefined
       ? null
       : await readConfigFile(configDir, codegen.configFile);
 
+  const inlineClientSchema =
+    options.clientSchema !== undefined &&
+    isInlineClientSdl(options.clientSchema);
+  const clientSchemaPath =
+    options.clientSchema === undefined || inlineClientSchema
+      ? undefined
+      : path.resolve(configDir, options.clientSchema);
+  const clientSchemaContents =
+    options.clientSchema === undefined
+      ? undefined
+      : inlineClientSchema
+        ? options.clientSchema
+        : await readConfigFile(configDir, options.clientSchema);
+
+  const ignorePaths = [
+    ...(options.ignorePaths ?? []),
+    ...(clientSchemaPath === undefined ? [] : [clientSchemaPath]),
+  ];
+  const documents = await collectDocumentInputs(
+    sourceConfig,
+    configDir,
+    ignorePaths,
+  );
+
   const material = {
     version: 1,
     sdlHash: options.sdlHash,
     documents,
+    ...(clientSchemaContents === undefined
+      ? {}
+      : { clientSchema: clientSchemaContents }),
     codegen:
       codegen === undefined
         ? null

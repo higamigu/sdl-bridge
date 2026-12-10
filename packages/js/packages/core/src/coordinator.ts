@@ -189,6 +189,9 @@ export class BridgeCoordinator {
       configDir: this.configDir,
       lockfile: this.lockfile,
       logger: this.logger,
+      ...(this.config.validation === undefined
+        ? {}
+        : { validation: this.config.validation }),
       ...(this.runnerDependencies === undefined
         ? {}
         : { dependencies: this.runnerDependencies }),
