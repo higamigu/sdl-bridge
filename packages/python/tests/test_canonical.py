@@ -93,7 +93,10 @@ def test_canonicalize_keeps_input_and_argument_deprecation() -> None:
     result = canonicalize_schema(schema)
 
     assert 'q(old: String = null @deprecated(reason: "gone")): String' in result.sdl
-    assert 'old: String = null @deprecated(reason: "gone")' in result.sdl
+    assert (
+        'input In {\n  old: String = null @deprecated(reason: "gone")\n}'
+        in result.sdl
+    )
 
 
 def test_canonicalize_preserves_strawberry_one_of() -> None:
