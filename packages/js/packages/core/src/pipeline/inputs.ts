@@ -173,7 +173,7 @@ export async function computeInputsHash(
   const clientSchemaPath =
     options.clientSchema === undefined || inlineClientSchema
       ? undefined
-      : path.resolve(configDir, options.clientSchema);
+      : resolveAgainstConfigDir(configDir, options.clientSchema);
   const clientSchemaContents =
     options.clientSchema === undefined
       ? undefined
