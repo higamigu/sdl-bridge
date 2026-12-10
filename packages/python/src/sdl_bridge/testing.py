@@ -66,7 +66,9 @@ def extract_schema(
 
     obj = load_target(target)
     adapter_result = resolve_schema(obj, adapter=adapter)
-    canonical = canonicalize_schema(adapter_result.schema, sort_schema=sort_schema)
+    canonical = canonicalize_schema(
+        adapter_result.schema, sort_schema=sort_schema, sdl=adapter_result.sdl
+    )
     return ExtractedSchema(
         sdl=canonical.sdl,
         hash=canonical.hash,

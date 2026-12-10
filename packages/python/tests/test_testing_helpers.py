@@ -24,6 +24,23 @@ schema = build_schema(
 )
 """
 
+STRAWBERRY_ONE_OF_SCHEMA = """
+import strawberry
+
+@strawberry.input(one_of=True)
+class ProductBy:
+    id: strawberry.ID | None
+    slug: str | None
+
+@strawberry.type
+class Query:
+    @strawberry.field
+    def product(self, by: ProductBy) -> str:
+        return "x"
+
+schema = strawberry.Schema(query=Query)
+"""
+
 
 def test_extract_schema_isolated(project) -> None:
     target = project.write_module(BASIC_SCHEMA)
@@ -55,6 +72,20 @@ def test_extract_schema_can_disable_sorting(project) -> None:
     extracted = extract_schema(target, sort_schema=False)
 
     assert extracted.sdl.index("zebra") < extracted.sdl.index("alpha")
+
+
+def test_extract_schema_in_process_matches_isolated_for_strawberry_one_of(
+    project,
+) -> None:
+    pytest.importorskip("strawberry")
+    target = project.write_module(STRAWBERRY_ONE_OF_SCHEMA)
+
+    isolated = extract_schema(target, isolated=True)
+    in_process = extract_schema(target, isolated=False)
+
+    assert "@oneOf" in isolated.sdl
+    assert in_process.hash == isolated.hash
+    assert in_process.sdl == isolated.sdl
 
 
 def test_assert_schema_valid_returns_extraction(project) -> None:

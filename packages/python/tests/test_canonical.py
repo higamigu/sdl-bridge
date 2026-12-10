@@ -101,48 +101,38 @@ def test_canonicalize_keeps_input_and_argument_deprecation() -> None:
 
 def test_canonicalize_preserves_strawberry_one_of() -> None:
     strawberry = pytest.importorskip("strawberry")
-    from typing import Annotated
-
     from sdl_bridge.adapters.strawberry import StrawberryAdapter
 
-    @strawberry.input(one_of=True)
-    class ProductBy:
-        id: strawberry.ID | None
-        slug: str | None
+    def build(one_of: bool):
+        @strawberry.input(one_of=one_of)
+        class ProductBy:
+            id: strawberry.ID | None
+            slug: str | None
 
-    @strawberry.input
-    class PlainInput:
-        old: Annotated[str | None, strawberry.field(deprecation_reason="gone")] = None
+        @strawberry.type
+        class Query:
+            @strawberry.field
+            def product(self, by: ProductBy) -> str:
+                return "x"
 
-    @strawberry.type
-    class Query:
-        @strawberry.field
-        def product(self, by: ProductBy, plain: PlainInput) -> str:
-            return "x"
+        return StrawberryAdapter().to_graphql_schema(strawberry.Schema(query=Query))
 
-    result = StrawberryAdapter().to_graphql_schema(strawberry.Schema(query=Query))
-    canonical = canonicalize_schema(result.schema, sdl=result.sdl)
+    one_of = build(True)
+    canonical = canonicalize_schema(one_of.schema, sdl=one_of.sdl)
 
     assert "input ProductBy @oneOf" in canonical.sdl
     assert "directive @oneOf on INPUT_OBJECT" in canonical.sdl
-    assert 'old: String = null @deprecated(reason: "gone")' in canonical.sdl
     # The merged SDL must remain buildable, not just printable.
     build_schema(canonical.sdl)
 
-    @strawberry.input
-    class NotOneOf:
-        id: strawberry.ID | None
-        slug: str | None
-
-    @strawberry.type
-    class PlainQuery:
-        @strawberry.field
-        def product(self, by: NotOneOf) -> str:
-            return "x"
-
-    plain = StrawberryAdapter().to_graphql_schema(strawberry.Schema(query=PlainQuery))
+    # Both schemas share identical type/field names; the only difference is
+    # one_of=True vs one_of=False, so the hash assertion is not tautological.
+    plain = build(False)
     plain_canonical = canonicalize_schema(plain.schema, sdl=plain.sdl)
+
+    assert "@oneOf" not in plain_canonical.sdl
     assert plain_canonical.hash != canonical.hash
+    build_schema(plain_canonical.sdl)
 
 
 def test_canonicalize_preserves_strawberry_federation_directives() -> None:
@@ -167,6 +157,31 @@ def test_canonicalize_preserves_strawberry_federation_directives() -> None:
 
     assert 'type FedProduct @key(fields: "id")' in canonical.sdl
     assert "@link(" in canonical.sdl
+    build_schema(canonical.sdl)
+
+
+def test_canonicalize_builds_federation_extend_true_types() -> None:
+    strawberry = pytest.importorskip("strawberry")
+
+    @strawberry.federation.type(keys=["id"], extend=True)
+    class ExtUser:
+        id: strawberry.ID
+        name: str
+
+    @strawberry.type
+    class Query:
+        @strawberry.field
+        def user(self) -> ExtUser:
+            return ExtUser(id="1", name="x")
+
+    from sdl_bridge.adapters.strawberry import StrawberryAdapter
+    result = StrawberryAdapter().to_graphql_schema(
+        strawberry.federation.Schema(query=Query)
+    )
+    canonical = canonicalize_schema(result.schema, sdl=result.sdl)
+
+    assert 'type ExtUser @key(fields: "id")' in canonical.sdl
+    assert "extend type ExtUser" not in canonical.sdl
     build_schema(canonical.sdl)
 
 

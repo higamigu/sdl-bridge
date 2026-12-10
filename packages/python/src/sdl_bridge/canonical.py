@@ -115,6 +115,16 @@ def _sorted(nodes: Iterable[object]) -> tuple:
     return tuple(sorted(nodes, key=_sort_key))
 
 
+def _directive_sort_key(node: object) -> tuple[str, str]:
+    # Printed form is a stable tie-break for repeatable directives that share
+    # a name (for example several @key applications).
+    return (_node_name(node), print_ast(node))
+
+
+def _sorted_directives(nodes: Iterable[object]) -> tuple:
+    return tuple(sorted(map(_sort_child, nodes), key=_directive_sort_key))
+
+
 def _sort_child(node: object) -> object:
     overrides: dict[str, object] = {}
     if hasattr(node, "arguments"):
@@ -122,12 +132,15 @@ def _sort_child(node: object) -> object:
             map(_sort_child, _children(node, "arguments"))
         )
     if hasattr(node, "directives"):
-        overrides["directives"] = _sorted(_children(node, "directives"))
+        overrides["directives"] = _sorted_directives(_children(node, "directives"))
     return _rebuild(node, **overrides) if overrides else node
 
 
+_OPERATION_ORDER = {"query": 0, "mutation": 1, "subscription": 2}
+
+
 def _sort_definition(node: object) -> object:
-    directives = _sorted(_children(node, "directives"))
+    directives = _sorted_directives(_children(node, "directives"))
     if isinstance(node, (ObjectTypeDefinitionNode, ObjectTypeExtensionNode)):
         return _rebuild(
             node,
@@ -169,8 +182,100 @@ def _sort_definition(node: object) -> object:
             locations=_sorted(_children(node, "locations")),
         )
     if isinstance(node, (SchemaDefinitionNode, SchemaExtensionNode)):
-        return _rebuild(node, directives=directives)
+        operation_types = tuple(
+            sorted(
+                _children(node, "operation_types"),
+                key=lambda item: _OPERATION_ORDER.get(
+                    getattr(getattr(item, "operation", None), "value", None), 3
+                ),
+            )
+        )
+        return _rebuild(
+            node, directives=directives, operation_types=operation_types
+        )
     return node
+
+
+# Framework printers (notably Strawberry Federation with ``extend=True``) can
+# emit type extensions without a matching base definition. Convert those
+# orphans into definitions so the exported SDL builds under graphql-core and
+# graphql-js, merging the core definition when one exists.
+_EXTENSION_DEFINITIONS: dict[type, type] = {
+    ObjectTypeExtensionNode: ObjectTypeDefinitionNode,
+    InterfaceTypeExtensionNode: InterfaceTypeDefinitionNode,
+    InputObjectTypeExtensionNode: InputObjectTypeDefinitionNode,
+    EnumTypeExtensionNode: EnumTypeDefinitionNode,
+    UnionTypeExtensionNode: UnionTypeDefinitionNode,
+    ScalarTypeExtensionNode: ScalarTypeDefinitionNode,
+}
+
+_MERGEABLE_CHILDREN = ("fields", "values", "interfaces", "types")
+
+
+def _merge_directives(primary: Iterable[object], secondary: Iterable[object]) -> tuple:
+    """Combine applied directives, dropping exact duplicates.
+
+    ``primary`` (the extension's directives) wins over ``secondary`` (the core
+    definition's directives). Repeatable directives with different arguments
+    are all retained.
+    """
+
+    seen: set[tuple[str, str]] = set()
+    merged: list[object] = []
+    for directive in [*primary, *secondary]:
+        key = (_node_name(directive), print_ast(directive))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(directive)
+    return tuple(merged)
+
+
+def _extension_to_definition(
+    node: object,
+    definition_class: type,
+    core_definition: object | None,
+) -> object:
+    """Convert a type extension into a definition, merging core-only content."""
+
+    overrides: dict[str, object] = {
+        "description": (
+            getattr(core_definition, "description", None)
+            if core_definition is not None
+            else None
+        )
+    }
+    for attribute in _MERGEABLE_CHILDREN:
+        if not hasattr(node, attribute):
+            continue
+        core_children = (
+            _children(core_definition, attribute)
+            if core_definition is not None
+            else ()
+        )
+        by_name: dict[str, object] = {}
+        order: list[str] = []
+        for child in core_children:
+            name = _node_name(child)
+            by_name[name] = child
+            order.append(name)
+        for child in _children(node, attribute):
+            name = _node_name(child)
+            if name not in by_name:
+                order.append(name)
+            by_name[name] = child  # The extension's version takes precedence.
+        overrides[attribute] = tuple(by_name[name] for name in order)
+
+    overrides["directives"] = _merge_directives(
+        _children(node, "directives"),
+        _children(core_definition, "directives")
+        if core_definition is not None
+        else (),
+    )
+
+    values = {key: getattr(node, key) for key in node.keys}
+    values.update(overrides)
+    return definition_class(**values)
 
 
 def _definition_sort_key(node: object) -> tuple[int, str]:
@@ -195,15 +300,57 @@ def _merge_applied_directives(
     core path so existing hashes stay byte-identical.
     """
 
+    if not sdl.strip():
+        return None
+    core_sdl = print_schema(schema)
+    if not core_sdl.strip():
+        return None
+
     printed = parse(sdl)
-    core = parse(print_schema(schema))
+    core = parse(core_sdl)
 
     printed_keys = _collect_directive_keys(printed)
     core_keys = _collect_directive_keys(core)
     if printed_keys <= core_keys:
         return None
 
-    definitions: list[object] = list(printed.definitions)
+    core_definitions: dict[tuple[bool, str], object] = {}
+    for definition in core.definitions:
+        name = _node_name(definition)
+        if name:
+            core_definitions.setdefault(
+                (isinstance(definition, DirectiveDefinitionNode), name), definition
+            )
+
+    definitions: list[object] = []
+    for definition in printed.definitions:
+        definition_class = next(
+            (
+                converted
+                for extension_type, converted in _EXTENSION_DEFINITIONS.items()
+                if isinstance(definition, extension_type)
+            ),
+            None,
+        )
+        if definition_class is None:
+            definitions.append(definition)
+            continue
+        name = _node_name(definition)
+        has_base = any(
+            isinstance(other, definition_class) and _node_name(other) == name
+            for other in printed.definitions
+        )
+        if has_base:
+            # A real base definition exists; leave the extension as-is so the
+            # schema remains buildable and the core base is skipped below.
+            definitions.append(definition)
+            continue
+        definitions.append(
+            _extension_to_definition(
+                definition, definition_class, core_definitions.get((False, name))
+            )
+        )
+
     seen = {
         (isinstance(definition, DirectiveDefinitionNode), _node_name(definition))
         for definition in definitions
