@@ -46,3 +46,32 @@ jobs:
           pnpm typecheck
           pnpm build
           pnpm test
+
+  python-compat:
+    name: Python compat (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: floor
+            strawberry: "0.328.0"
+            graphql: "3.3.0"
+          - label: latest
+            strawberry: "latest"
+            graphql: "latest"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Install pinned Python dependencies
+        working-directory: packages/python
+        run: |
+          unset VIRTUAL_ENV
+          uv venv
+          uv pip install -e ".[dev]"
+          if [ "${{ matrix.strawberry }}" != "latest" ]; then
+            uv pip install "strawberry-graphql==${{ matrix.strawberry }}" "graphql-core==${{ matrix.graphql }}"
+          fi
+          .venv/bin/pytest -q

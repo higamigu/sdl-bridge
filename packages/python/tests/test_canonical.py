@@ -78,6 +78,24 @@ def test_canonicalize_empty_schema_has_known_empty_hash(
     assert result.hash == hashlib.sha256(b"\n").hexdigest()
 
 
+def test_canonicalize_keeps_input_and_argument_deprecation() -> None:
+    schema = build_schema(
+        '''
+        type Query {
+          q(old: String = null @deprecated(reason: "gone")): String
+        }
+        input In {
+          old: String = null @deprecated(reason: "gone")
+        }
+        '''
+    )
+
+    result = canonicalize_schema(schema)
+
+    assert 'q(old: String = null @deprecated(reason: "gone")): String' in result.sdl
+    assert 'old: String = null @deprecated(reason: "gone")' in result.sdl
+
+
 def test_canonicalize_preserves_strawberry_one_of() -> None:
     strawberry = pytest.importorskip("strawberry")
     from typing import Annotated
