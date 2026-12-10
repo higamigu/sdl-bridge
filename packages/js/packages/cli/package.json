@@ -1,6 +1,6 @@
 {
   "name": "@sdl-bridge/cli",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "CLI for sdl-bridge: watch and sync GraphQL SDL sources",
   "license": "MIT",
   "homepage": "https://github.com/higamigu/sdl-bridge#readme",
@@ -28,7 +28,8 @@
     "sdl-bridge": "./dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=20"

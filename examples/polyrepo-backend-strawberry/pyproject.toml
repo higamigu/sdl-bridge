@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Example polyrepo backend that serves a Strawberry schema through sdl-bridge"
 requires-python = ">=3.10"
 dependencies = [
-  "strawberry-graphql>=0.200.0",
+  "strawberry-graphql>=0.328.0",
 ]
 
 [project.optional-dependencies]

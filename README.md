@@ -237,7 +237,7 @@ Standard Apollo Client documents use directives such as `@connection`,
 
 ```graphql
 directive @connection(key: String!, filter: [String!]) on FIELD
-directive @nonreactive on FIELD | FRAGMENT_SPREAD
+directive @nonreactive on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
 directive @export(as: String!) on FIELD
 directive @unmask(mode: String) on FRAGMENT_SPREAD
 directive @defer(if: Boolean, label: String) on FRAGMENT_SPREAD | INLINE_FRAGMENT

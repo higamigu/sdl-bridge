@@ -15,17 +15,32 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Verify tag matches Python and JS package versions
+      - name: Verify tag matches Python, JS packages, and CLI source versions
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           python3 - "$TAG_VERSION" <<'PY'
-          import json, pathlib, sys, tomllib
+          import json, pathlib, re, sys, tomllib
 
           expected = sys.argv[1]
           py_version = tomllib.loads(
               pathlib.Path("packages/python/pyproject.toml").read_text()
           )["project"]["version"]
           assert py_version == expected, f"pyproject.toml version {py_version} != tag {expected}"
+
+          def find_version(path, pattern):
+              match = re.search(pattern, pathlib.Path(path).read_text(), re.MULTILINE)
+              assert match is not None, f"could not find version in {path}"
+              return match.group(1)
+
+          py_module_version = find_version(
+              "packages/python/src/sdl_bridge/_version.py", r'^__version__ = "([^"]+)"$'
+          )
+          assert py_module_version == expected, f"_version.py version {py_module_version} != tag {expected}"
+
+          cli_source_version = find_version(
+              "packages/js/packages/cli/src/index.ts", r'^const VERSION = "([^"]+)";$'
+          )
+          assert cli_source_version == expected, f"index.ts VERSION {cli_source_version} != tag {expected}"
 
           for pkg in ("core", "cli", "unplugin"):
               path = pathlib.Path(f"packages/js/packages/{pkg}/package.json")

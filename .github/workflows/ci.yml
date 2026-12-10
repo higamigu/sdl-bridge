@@ -55,16 +55,18 @@ jobs:
       matrix:
         include:
           - label: floor
+            python: "3.10"
             strawberry: "0.328.0"
             graphql: "3.3.0"
           - label: latest
+            python: "3.12"
             strawberry: "latest"
             graphql: "latest"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
         with:
-          python-version: "3.12"
+          python-version: "${{ matrix.python }}"
       - name: Install pinned Python dependencies
         working-directory: packages/python
         run: |

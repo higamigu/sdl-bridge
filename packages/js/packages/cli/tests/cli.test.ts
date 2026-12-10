@@ -35,6 +35,10 @@ function fileSource(input: string, output: string): SdlBridgeConfig["sources"][s
   };
 }
 
+const cliPackageJson = JSON.parse(
+  await fs.readFile(new URL("../package.json", import.meta.url), "utf8"),
+) as { version: string };
+
 describe("sdl-bridge CLI", () => {
   let directory: string;
   let configPath: string;
@@ -167,7 +171,7 @@ describe("sdl-bridge CLI", () => {
 
     const version = captureIo();
     expect(await runCli(["--version"], version.io)).toBe(0);
-    expect(version.stdout().trim()).toMatch(/^\d+\.\d+\.\d+/);
+    expect(version.stdout().trim()).toBe(cliPackageJson.version);
   });
 
   it("watch starts, syncs initially, and stops when aborted", async () => {
