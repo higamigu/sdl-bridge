@@ -336,6 +336,17 @@ export async function assertPythonAvailable(): Promise<void> {
     timeoutMs: 15_000,
   });
   if (result.code !== 0) {
+    // A bare SDL_BRIDGE_PYTHON command that is not on PATH fails at spawn
+    // with ENOENT (and a null exit code), not with an import error.
+    if (result.code === null && /ENOENT|not found/i.test(result.stderr)) {
+      throw new Error(
+        `E2E Python interpreter not found: ${PYTHON_BIN}.\n` +
+          `Create it with:\n` +
+          `  cd packages/python && uv venv && uv pip install -e ".[dev]"\n` +
+          `Or set SDL_BRIDGE_PYTHON to an interpreter that has sdl-bridge installed.\n` +
+          `stderr:\n${result.stderr}`,
+      );
+    }
     throw new Error(
       `E2E Python interpreter ${PYTHON_BIN} cannot import sdl_bridge.\n` +
         `Install it with:\n` +
