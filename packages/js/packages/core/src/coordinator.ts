@@ -300,6 +300,27 @@ export class BridgeCoordinator {
     sourceConfig: SourceConfig,
   ): Promise<void> {
     const runner = this.runnerFor(sourceName, sourceConfig);
+    // Start document watching before the connector runs its initial codegen so
+    // edits during that window are not lost.
+    await this.startDocumentWatcher(sourceName, sourceConfig, runner);
+
+    try {
+      await this.startConnector(sourceName, sourceConfig, runner);
+    } catch (error) {
+      const watcher = this.documentWatchers.get(sourceName);
+      if (watcher !== undefined) {
+        this.documentWatchers.delete(sourceName);
+        await watcher.stop().catch(() => undefined);
+      }
+      throw error;
+    }
+  }
+
+  private async startConnector(
+    sourceName: string,
+    sourceConfig: SourceConfig,
+    runner: SourceRunner,
+  ): Promise<void> {
     const endpoint = sourceConfig.source;
 
     switch (endpoint.type) {
@@ -381,8 +402,6 @@ export class BridgeCoordinator {
         break;
       }
     }
-
-    await this.startDocumentWatcher(sourceName, sourceConfig, runner);
   }
 
   /**
@@ -414,9 +433,6 @@ export class BridgeCoordinator {
     }
 
     const patterns = [...sourceConfig.documents];
-    if (clientSchemaPath !== undefined) {
-      patterns.push(clientSchemaPath);
-    }
 
     const ignorePaths = new Set<string>([
       path.resolve(runner.sdlPath),
@@ -429,6 +445,9 @@ export class BridgeCoordinator {
     const watcher = new DocumentWatcher({
       configDir: this.configDir,
       patterns,
+      ...(clientSchemaPath === undefined
+        ? {}
+        : { files: [clientSchemaPath] }),
       ignorePaths: [...ignorePaths],
       ...(this.fileDebounceMs === undefined
         ? {}

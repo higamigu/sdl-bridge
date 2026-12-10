@@ -35,6 +35,11 @@ export interface DocumentWatcherOptions {
   configDir: string;
   /** Document globs from the source config. */
   patterns: readonly string[];
+  /**
+   * Literal file paths (config-dir-relative or absolute). Unlike `patterns`,
+   * these never go through `watchRoot` glob-magic truncation.
+   */
+  files?: readonly string[];
   /** Absolute paths that must not trigger a regeneration (generated outputs). */
   ignorePaths?: readonly string[];
   debounceMs?: number;
@@ -54,6 +59,8 @@ export class DocumentWatcher {
   private readonly configDir: string;
   private readonly debounceMs: number;
   private readonly ignorePaths: Set<string>;
+  private readonly literalFiles: Set<string>;
+  private readonly patternRoots: string[] = [];
   private watcher: FSWatcher | undefined;
   private running = false;
   private timer: NodeJS.Timeout | undefined;
@@ -66,6 +73,9 @@ export class DocumentWatcher {
     this.ignorePaths = new Set(
       (options.ignorePaths ?? []).map((entry) => path.resolve(entry)),
     );
+    this.literalFiles = new Set(
+      (options.files ?? []).map((file) => path.resolve(this.configDir, file)),
+    );
   }
 
   async start(): Promise<void> {
@@ -74,11 +84,18 @@ export class DocumentWatcher {
     }
 
     const roots = new Set<string>();
+    this.patternRoots.length = 0;
     for (const pattern of this.options.patterns) {
       const root = watchRoot(pattern, this.configDir);
       if (root !== null) {
         roots.add(root);
+        this.patternRoots.push(root);
       }
+    }
+    // Literal files are watched at their exact directory: a parent path may
+    // contain glob magic (e.g. `work (2026)`), which watchRoot would truncate.
+    for (const file of this.literalFiles) {
+      roots.add(path.dirname(file));
     }
 
     const existing: string[] = [];
@@ -110,9 +127,14 @@ export class DocumentWatcher {
     });
     this.watcher = watcher;
 
-    watcher.on("add", () => this.schedule());
-    watcher.on("change", () => this.schedule());
-    watcher.on("unlink", () => this.schedule());
+    const onDocumentEvent = (candidate: string): void => {
+      if (this.isRelevant(candidate)) {
+        this.schedule();
+      }
+    };
+    watcher.on("add", onDocumentEvent);
+    watcher.on("change", onDocumentEvent);
+    watcher.on("unlink", onDocumentEvent);
     watcher.on("error", (error: unknown) => {
       this.options.logger?.warn(
         `sdl-bridge document watcher: ${error instanceof Error ? error.message : String(error)}`,
@@ -138,6 +160,23 @@ export class DocumentWatcher {
     this.watcher = undefined;
     await watcher?.close();
     await this.changeChain.catch(() => undefined);
+  }
+
+  /**
+   * A change matters when it hits a literal file or a file under one of the
+   * pattern-derived roots. Chokidar only emits paths inside the watched roots,
+   * so this keeps existing glob behavior while recognizing literal files.
+   */
+  private isRelevant(candidate: string): boolean {
+    const absolute = path.isAbsolute(candidate)
+      ? path.resolve(candidate)
+      : path.resolve(this.configDir, candidate);
+    if (this.literalFiles.has(absolute)) {
+      return true;
+    }
+    return this.patternRoots.some(
+      (root) => absolute === root || absolute.startsWith(`${root}${path.sep}`),
+    );
   }
 
   private isIgnored(candidate: string): boolean {

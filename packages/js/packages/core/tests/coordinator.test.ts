@@ -1,10 +1,13 @@
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BridgeCoordinator,
+  DocumentWatcher,
+  FileConnector,
   hashBytes,
   readLockfile,
+  type Logger,
   type SdlBridgeConfig,
 } from "@sdl-bridge/core";
 import {
@@ -424,5 +427,160 @@ describe("BridgeCoordinator", () => {
       { sourceNames: ["nope"] },
     );
     await expect(coordinator.sync()).rejects.toThrow(/Unknown source: nope/);
+  });
+
+  function codegenCoordinatorFor(): BridgeCoordinator {
+    return coordinatorFor(
+      configFor({
+        core: {
+          source: { type: "file", path: "input.graphql" },
+          documents: ["src/**/*.ts"],
+          outputs: {
+            sdl: { path: "generated/schema.graphql" },
+            codegen: { generates: { "generated/types.ts": {} } },
+          },
+        },
+      }),
+      {
+        runnerDependencies: {
+          codegen: {
+            importCodegen: async () => ({ generate: async () => [] }),
+          },
+        },
+      },
+    );
+  }
+
+  it("watches a file-backed clientSchema in a glob-magic directory without widening above configDir", async () => {
+    const magicRoot = await createTempDir();
+    const magicConfigDir = path.join(magicRoot, "work (2026)");
+    await fs.mkdir(magicConfigDir, { recursive: true });
+    const inputPath = path.join(magicConfigDir, "input.graphql");
+    await fs.writeFile(inputPath, "type Query { hello: String }\n");
+    const clientSchemaPath = path.join(magicConfigDir, "client.graphql");
+    await fs.writeFile(clientSchemaPath, "directive @oneOf on INPUT_OBJECT\n");
+    const outsidePath = path.join(magicRoot, "outside.graphql");
+    await fs.writeFile(outsidePath, "type Outside { b: Boolean }\n");
+
+    const debugMessages: string[] = [];
+    const logger: Logger = {
+      error: () => undefined,
+      warn: () => undefined,
+      info: () => undefined,
+      debug: (message: string) => {
+        debugMessages.push(message);
+      },
+    };
+    const coordinator = new BridgeCoordinator({
+      config: {
+        ...configFor({
+          core: {
+            source: { type: "file", path: "input.graphql" },
+            documents: [],
+            outputs: {
+              sdl: { path: "generated/schema.graphql" },
+              codegen: { generates: { "generated/types.ts": {} } },
+            },
+          },
+        }),
+        validation: { clientSchema: "client.graphql" },
+      },
+      configPath: path.join(magicConfigDir, "sdl-bridge.config.json"),
+      configDir: magicConfigDir,
+      logger,
+      fileDebounceMs: 20,
+      runnerDependencies: {
+        codegen: {
+          importCodegen: async () => ({ generate: async () => [] }),
+        },
+      },
+    });
+
+    try {
+      await coordinator.start();
+      const documentChanges = (): number =>
+        debugMessages.filter((message) => message.includes("documents changed"))
+          .length;
+      const before = documentChanges();
+
+      await fs.writeFile(outsidePath, "type Outside { changed: Boolean }\n");
+      await sleep(150);
+      expect(documentChanges()).toBe(before);
+
+      await fs.writeFile(clientSchemaPath, "directive @twoOf on INPUT_OBJECT\n");
+      await waitFor(() => documentChanges() > before, {
+        timeoutMs: 5_000,
+        message: "literal clientSchema edit did not trigger regeneration",
+      });
+    } finally {
+      await coordinator.stop();
+      await removeTempDir(magicRoot);
+    }
+  });
+
+  it("starts the document watcher before connector.start() completes", async () => {
+    const inputPath = path.join(directory, "input.graphql");
+    await fs.writeFile(inputPath, "type Query { hello: String }\n");
+    const documentPath = path.join(directory, "src/query.ts");
+    await fs.mkdir(path.dirname(documentPath), { recursive: true });
+    await fs.writeFile(documentPath, "query First { hello }\n");
+
+    const coordinator = codegenCoordinatorFor();
+    const order: string[] = [];
+    const originalDocumentStart = DocumentWatcher.prototype.start;
+    vi.spyOn(DocumentWatcher.prototype, "start").mockImplementation(
+      async function (this: DocumentWatcher) {
+        order.push("document-watcher");
+        return originalDocumentStart.call(this);
+      },
+    );
+    vi.spyOn(FileConnector.prototype, "start").mockImplementation(async () => {
+      order.push("connector");
+      await sleep(10);
+    });
+
+    try {
+      await coordinator.start();
+      expect(order).toEqual(["document-watcher", "connector"]);
+    } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("stops the document watcher when connector.start() rejects", async () => {
+    const inputPath = path.join(directory, "input.graphql");
+    await fs.writeFile(inputPath, "type Query { hello: String }\n");
+    const documentPath = path.join(directory, "src/query.ts");
+    await fs.mkdir(path.dirname(documentPath), { recursive: true });
+    await fs.writeFile(documentPath, "query First { hello }\n");
+
+    const coordinator = codegenCoordinatorFor();
+    let startedWatcher: DocumentWatcher | undefined;
+    const stoppedWatchers: DocumentWatcher[] = [];
+    const originalDocumentStart = DocumentWatcher.prototype.start;
+    const originalDocumentStop = DocumentWatcher.prototype.stop;
+    vi.spyOn(DocumentWatcher.prototype, "start").mockImplementation(
+      async function (this: DocumentWatcher) {
+        startedWatcher = this;
+        return originalDocumentStart.call(this);
+      },
+    );
+    vi.spyOn(DocumentWatcher.prototype, "stop").mockImplementation(
+      async function (this: DocumentWatcher) {
+        stoppedWatchers.push(this);
+        return originalDocumentStop.call(this);
+      },
+    );
+    vi.spyOn(FileConnector.prototype, "start").mockRejectedValue(
+      new Error("connector exploded"),
+    );
+
+    try {
+      await coordinator.start();
+      expect(startedWatcher).toBeInstanceOf(DocumentWatcher);
+      expect(stoppedWatchers).toEqual([startedWatcher]);
+    } finally {
+      await coordinator.stop();
+    }
   });
 });
