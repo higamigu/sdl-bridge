@@ -121,7 +121,11 @@ def _success_envelope(target: str, adapter: str, sort_schema: bool) -> dict:
         )
         raise UnsupportedSchemaError(f"Invalid GraphQL schema: {joined}")
 
-    canonical = canonicalize_schema(adapter_result.schema, sort_schema=sort_schema)
+    canonical = canonicalize_schema(
+        adapter_result.schema,
+        sort_schema=sort_schema,
+        sdl=adapter_result.sdl,
+    )
     return {
         "ok": True,
         "sdl": canonical.sdl,

@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import hashlib
 import os
 from pathlib import Path
@@ -78,6 +76,99 @@ def test_canonicalize_empty_schema_has_known_empty_hash(
     assert result.sdl == "\n"
     assert result.sdl_bytes == b"\n"
     assert result.hash == hashlib.sha256(b"\n").hexdigest()
+
+
+def test_canonicalize_preserves_strawberry_one_of() -> None:
+    strawberry = pytest.importorskip("strawberry")
+    from typing import Annotated
+
+    from sdl_bridge.adapters.strawberry import StrawberryAdapter
+
+    @strawberry.input(one_of=True)
+    class ProductBy:
+        id: strawberry.ID | None
+        slug: str | None
+
+    @strawberry.input
+    class PlainInput:
+        old: Annotated[str | None, strawberry.field(deprecation_reason="gone")] = None
+
+    @strawberry.type
+    class Query:
+        @strawberry.field
+        def product(self, by: ProductBy, plain: PlainInput) -> str:
+            return "x"
+
+    result = StrawberryAdapter().to_graphql_schema(strawberry.Schema(query=Query))
+    canonical = canonicalize_schema(result.schema, sdl=result.sdl)
+
+    assert "input ProductBy @oneOf" in canonical.sdl
+    assert "directive @oneOf on INPUT_OBJECT" in canonical.sdl
+    assert 'old: String = null @deprecated(reason: "gone")' in canonical.sdl
+    # The merged SDL must remain buildable, not just printable.
+    build_schema(canonical.sdl)
+
+    @strawberry.input
+    class NotOneOf:
+        id: strawberry.ID | None
+        slug: str | None
+
+    @strawberry.type
+    class PlainQuery:
+        @strawberry.field
+        def product(self, by: NotOneOf) -> str:
+            return "x"
+
+    plain = StrawberryAdapter().to_graphql_schema(strawberry.Schema(query=PlainQuery))
+    plain_canonical = canonicalize_schema(plain.schema, sdl=plain.sdl)
+    assert plain_canonical.hash != canonical.hash
+
+
+def test_canonicalize_preserves_strawberry_federation_directives() -> None:
+    strawberry = pytest.importorskip("strawberry")
+    from sdl_bridge.adapters.strawberry import StrawberryAdapter
+
+    @strawberry.federation.type(keys=["id"])
+    class FedProduct:
+        id: strawberry.ID
+        name: str
+
+    @strawberry.type
+    class Query:
+        @strawberry.field
+        def product(self) -> FedProduct:
+            return FedProduct(id="1", name="x")
+
+    result = StrawberryAdapter().to_graphql_schema(
+        strawberry.federation.Schema(query=Query)
+    )
+    canonical = canonicalize_schema(result.schema, sdl=result.sdl)
+
+    assert 'type FedProduct @key(fields: "id")' in canonical.sdl
+    assert "@link(" in canonical.sdl
+    build_schema(canonical.sdl)
+
+
+def test_canonicalize_plain_strawberry_is_unchanged_by_sdl_path() -> None:
+    strawberry = pytest.importorskip("strawberry")
+    from sdl_bridge.adapters.strawberry import StrawberryAdapter
+
+    @strawberry.type
+    class Query:
+        """Query description."""
+
+        @strawberry.field(description="Field description")
+        def zebra(self) -> str:
+            return "z"
+
+        @strawberry.field
+        def alpha(self) -> str:
+            return "a"
+
+    result = StrawberryAdapter().to_graphql_schema(strawberry.Schema(query=Query))
+    assert canonicalize_schema(result.schema, sdl=result.sdl) == canonicalize_schema(
+        result.schema
+    )
 
 
 def test_write_atomic_replaces_content_and_leaves_no_temp_file(tmp_path: Path) -> None:

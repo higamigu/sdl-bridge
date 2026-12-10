@@ -58,13 +58,21 @@ class StrawberryAdapter:
                 f"{type(target_obj).__qualname__}; expected strawberry.Schema."
             )
 
+        printed = str(target_obj)
         schema = getattr(target_obj, "_schema", None)
         if not isinstance(schema, GraphQLSchema):
             # Resilient fallback if a future Strawberry release renames _schema.
-            schema = graphql.build_schema(str(target_obj))
+            try:
+                schema = graphql.build_schema(printed)
+            except Exception as exc:
+                raise UnsupportedSchemaError(
+                    "Strawberry schema has no usable graphql-core `_schema` and its "
+                    f"printed SDL could not be built: {exc}"
+                ) from exc
 
         return AdapterResult(
             schema=schema,
             adapter_name=self.name,
             adapter_version=_strawberry_version(),
+            sdl=printed,
         )

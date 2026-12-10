@@ -13,7 +13,29 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from graphql import GraphQLSchema, lexicographic_sort_schema, print_schema
+from graphql import (
+    DirectiveDefinitionNode,
+    DocumentNode,
+    EnumTypeDefinitionNode,
+    EnumTypeExtensionNode,
+    GraphQLSchema,
+    InputObjectTypeDefinitionNode,
+    InputObjectTypeExtensionNode,
+    InterfaceTypeDefinitionNode,
+    InterfaceTypeExtensionNode,
+    ObjectTypeDefinitionNode,
+    ObjectTypeExtensionNode,
+    ScalarTypeDefinitionNode,
+    ScalarTypeExtensionNode,
+    SchemaDefinitionNode,
+    SchemaExtensionNode,
+    UnionTypeDefinitionNode,
+    UnionTypeExtensionNode,
+    lexicographic_sort_schema,
+    parse,
+    print_ast,
+    print_schema,
+)
 
 
 @dataclass(frozen=True)
@@ -25,8 +47,188 @@ class CanonicalResult:
     sdl_bytes: bytes
 
 
+def _node_name(node: object) -> str:
+    name = getattr(node, "name", None)
+    value = getattr(name, "value", None)
+    return value if isinstance(value, str) else ""
+
+
+def _children(node: object, attribute: str) -> tuple:
+    return tuple(getattr(node, attribute, None) or ())
+
+
+def _collect_directive_keys(document: DocumentNode) -> set[tuple[str, str, str, str]]:
+    """Collect applied-directive presence keys, ignoring directive arguments."""
+
+    keys: set[tuple[str, str, str, str]] = set()
+
+    def add(node: object, kind: str, type_name: str, field_name: str) -> None:
+        for directive in _children(node, "directives"):
+            keys.add((kind, type_name, field_name, _node_name(directive)))
+
+    for definition in document.definitions:
+        type_name = _node_name(definition)
+        kind = "schema" if isinstance(
+            definition, (SchemaDefinitionNode, SchemaExtensionNode)
+        ) else "type"
+        add(definition, kind, type_name, "")
+
+        if isinstance(
+            definition, (InputObjectTypeDefinitionNode, InputObjectTypeExtensionNode)
+        ):
+            for input_field in _children(definition, "fields"):
+                add(input_field, "input_field", type_name, _node_name(input_field))
+        else:
+            for field in _children(definition, "fields"):
+                add(field, "field", type_name, _node_name(field))
+                for argument in _children(field, "arguments"):
+                    add(
+                        argument,
+                        "argument",
+                        type_name,
+                        _node_name(argument),
+                    )
+        for value in _children(definition, "values"):
+            add(value, "enum_value", type_name, _node_name(value))
+
+    return keys
+
+
+def _rebuild(node: object, **overrides: object) -> object:
+    """Copy an AST node, replacing only the supplied fields."""
+
+    values = {key: getattr(node, key) for key in getattr(node, "keys", ())}
+    values.update(overrides)
+    return node.__class__(**values)
+
+
+def _sort_key(node: object) -> tuple[int, str]:
+    name = getattr(node, "name", None)
+    value = getattr(name, "value", None)
+    if not isinstance(value, str):
+        value = getattr(node, "value", None)
+    return (0, value) if isinstance(value, str) else (1, "")
+
+
+def _sorted(nodes: tuple) -> tuple:
+    return tuple(sorted(nodes, key=_sort_key))
+
+
+def _sort_child(node: object) -> object:
+    overrides: dict[str, object] = {}
+    if hasattr(node, "arguments"):
+        overrides["arguments"] = _sorted(_children(node, "arguments"))
+    if hasattr(node, "directives"):
+        overrides["directives"] = _sorted(_children(node, "directives"))
+    return _rebuild(node, **overrides) if overrides else node
+
+
+def _sort_definition(node: object) -> object:
+    directives = _sorted(_children(node, "directives"))
+    if isinstance(node, (ObjectTypeDefinitionNode, ObjectTypeExtensionNode)):
+        return _rebuild(
+            node,
+            interfaces=_sorted(_children(node, "interfaces")),
+            fields=_sorted(map(_sort_child, _children(node, "fields"))),
+            directives=directives,
+        )
+    if isinstance(node, (InterfaceTypeDefinitionNode, InterfaceTypeExtensionNode)):
+        return _rebuild(
+            node,
+            fields=_sorted(map(_sort_child, _children(node, "fields"))),
+            directives=directives,
+        )
+    if isinstance(node, (InputObjectTypeDefinitionNode, InputObjectTypeExtensionNode)):
+        return _rebuild(
+            node,
+            fields=_sorted(map(_sort_child, _children(node, "fields"))),
+            directives=directives,
+        )
+    if isinstance(node, (EnumTypeDefinitionNode, EnumTypeExtensionNode)):
+        return _rebuild(
+            node,
+            values=_sorted(map(_sort_child, _children(node, "values"))),
+            directives=directives,
+        )
+    if isinstance(node, (UnionTypeDefinitionNode, UnionTypeExtensionNode)):
+        return _rebuild(
+            node,
+            types=_sorted(_children(node, "types")),
+            directives=directives,
+        )
+    if isinstance(node, (ScalarTypeDefinitionNode, ScalarTypeExtensionNode)):
+        return _rebuild(node, directives=directives)
+    if isinstance(node, DirectiveDefinitionNode):
+        return _rebuild(
+            node,
+            arguments=_sorted(map(_sort_child, _children(node, "arguments"))),
+            locations=_sorted(_children(node, "locations")),
+        )
+    if isinstance(node, (SchemaDefinitionNode, SchemaExtensionNode)):
+        return _rebuild(node, directives=directives)
+    return node
+
+
+def _definition_sort_key(node: object) -> tuple[int, str]:
+    if isinstance(node, (SchemaDefinitionNode, SchemaExtensionNode)):
+        return (0, "")
+    if isinstance(node, DirectiveDefinitionNode):
+        return (1, _node_name(node))
+    return (2, _node_name(node))
+
+
+def _merge_applied_directives(
+    schema: GraphQLSchema, sdl: str, sort_schema: bool
+) -> str | None:
+    """Merge framework-printed directive applications into the core schema SDL.
+
+    ``graphql-core`` does not retain every applied directive that a framework
+    printer emits (notably Strawberry's ``@oneOf`` and federation ``@key`` /
+    ``@link``). When the framework SDL adds applications, start from its
+    definitions and append missing core definitions (directive definitions,
+    helper scalars/enums) so the result remains buildable. With no new
+    applications, return ``None`` and leave canonicalization on the untouched
+    core path so existing hashes stay byte-identical.
+    """
+
+    printed = parse(sdl)
+    core = parse(print_schema(schema))
+
+    printed_keys = _collect_directive_keys(printed)
+    core_keys = _collect_directive_keys(core)
+    if printed_keys <= core_keys:
+        return None
+
+    definitions: list[object] = list(printed.definitions)
+    seen = {
+        _node_name(definition)
+        for definition in definitions
+        if _node_name(definition)
+    }
+    for definition in core.definitions:
+        if isinstance(definition, (SchemaDefinitionNode, SchemaExtensionNode)):
+            continue
+        name = _node_name(definition)
+        if name and name in seen:
+            continue
+        definitions.append(definition)
+        if name:
+            seen.add(name)
+
+    if sort_schema:
+        definitions = [
+            _sort_definition(definition)
+            for definition in sorted(definitions, key=_definition_sort_key)
+        ]
+
+    return print_ast(DocumentNode(definitions=tuple(definitions)))
+
+
 def canonicalize_schema(
-    schema: GraphQLSchema, sort_schema: bool = True
+    schema: GraphQLSchema,
+    sort_schema: bool = True,
+    *,
+    sdl: str | None = None,
 ) -> CanonicalResult:
     """Return canonical SDL for *schema*.
 
@@ -34,13 +236,19 @@ def canonicalize_schema(
     ``graphql-core``, normalize CRLF/CR to LF, strip trailing whitespace at EOF,
     append exactly one trailing newline, encode UTF-8 without BOM, then hash the
     exact bytes with SHA-256.
+
+    Adapters may supply framework-printed SDL; it is merged into core SDL only
+    when it carries applied directives that the core schema does not retain.
     """
 
-    if sort_schema:
-        schema = lexicographic_sort_schema(schema)
+    canonical_sdl = None
+    if sdl is not None:
+        canonical_sdl = _merge_applied_directives(schema, sdl, sort_schema)
+    if canonical_sdl is None:
+        printable = lexicographic_sort_schema(schema) if sort_schema else schema
+        canonical_sdl = print_schema(printable)
 
-    sdl = print_schema(schema)
-    sdl = sdl.replace("\r\n", "\n").replace("\r", "\n")
+    sdl = canonical_sdl.replace("\r\n", "\n").replace("\r", "\n")
     sdl = f"{sdl.rstrip()}\n"
     sdl_bytes = sdl.encode("utf-8")
     digest = hashlib.sha256(sdl_bytes).hexdigest()

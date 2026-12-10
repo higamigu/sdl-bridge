@@ -15,6 +15,9 @@ class AdapterResult:
     schema: GraphQLSchema
     adapter_name: str
     adapter_version: str | None = None
+    # Framework-printed SDL may carry applied directives that graphql-core
+    # does not retain on the schema object. Core still sorts/normalizes/hashes.
+    sdl: str | None = None
 
 
 class SchemaAdapter(Protocol):

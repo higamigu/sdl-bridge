@@ -86,6 +86,32 @@ def test_strawberry_adapter_falls_back_to_build_schema(
     assert "fallback: String" in graphql.print_schema(result.schema)
 
 
+def test_strawberry_fallback_returns_printed_sdl(monkeypatch) -> None:
+    pytest.importorskip("strawberry")
+    adapter = StrawberryAdapter()
+    monkeypatch.setattr(StrawberryAdapter, "can_handle", lambda self, obj: True)
+
+    class FakeSchema:
+        def __str__(self) -> str:
+            return "type Query { fallback: String }"
+
+    result = adapter.to_graphql_schema(FakeSchema())
+    assert result.sdl == "type Query { fallback: String }"
+
+
+def test_strawberry_fallback_federation_failure_is_actionable(monkeypatch) -> None:
+    pytest.importorskip("strawberry")
+    adapter = StrawberryAdapter()
+    monkeypatch.setattr(StrawberryAdapter, "can_handle", lambda self, obj: True)
+
+    class FakeFederationSchema:
+        def __str__(self) -> str:
+            return 'type Query @key(fields: "id") { id: ID! }'
+
+    with pytest.raises(UnsupportedSchemaError, match="_schema|printed SDL"):
+        adapter.to_graphql_schema(FakeFederationSchema())
+
+
 def test_strawberry_merge_types_example_exports_every_mutation() -> None:
     pytest.importorskip("strawberry")
 
