@@ -10,6 +10,7 @@ import hashlib
 import os
 import tempfile
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -86,7 +87,7 @@ def _collect_directive_keys(document: DocumentNode) -> set[tuple[str, str, str, 
                         argument,
                         "argument",
                         type_name,
-                        _node_name(argument),
+                        f"{_node_name(field)}.{_node_name(argument)}",
                     )
         for value in _children(definition, "values"):
             add(value, "enum_value", type_name, _node_name(value))
@@ -110,14 +111,16 @@ def _sort_key(node: object) -> tuple[int, str]:
     return (0, value) if isinstance(value, str) else (1, "")
 
 
-def _sorted(nodes: tuple) -> tuple:
+def _sorted(nodes: Iterable[object]) -> tuple:
     return tuple(sorted(nodes, key=_sort_key))
 
 
 def _sort_child(node: object) -> object:
     overrides: dict[str, object] = {}
     if hasattr(node, "arguments"):
-        overrides["arguments"] = _sorted(_children(node, "arguments"))
+        overrides["arguments"] = _sorted(
+            map(_sort_child, _children(node, "arguments"))
+        )
     if hasattr(node, "directives"):
         overrides["directives"] = _sorted(_children(node, "directives"))
     return _rebuild(node, **overrides) if overrides else node
@@ -135,6 +138,7 @@ def _sort_definition(node: object) -> object:
     if isinstance(node, (InterfaceTypeDefinitionNode, InterfaceTypeExtensionNode)):
         return _rebuild(
             node,
+            interfaces=_sorted(_children(node, "interfaces")),
             fields=_sorted(map(_sort_child, _children(node, "fields"))),
             directives=directives,
         )
@@ -201,7 +205,7 @@ def _merge_applied_directives(
 
     definitions: list[object] = list(printed.definitions)
     seen = {
-        _node_name(definition)
+        (isinstance(definition, DirectiveDefinitionNode), _node_name(definition))
         for definition in definitions
         if _node_name(definition)
     }
@@ -209,11 +213,12 @@ def _merge_applied_directives(
         if isinstance(definition, (SchemaDefinitionNode, SchemaExtensionNode)):
             continue
         name = _node_name(definition)
-        if name and name in seen:
+        key = (isinstance(definition, DirectiveDefinitionNode), name)
+        if name and key in seen:
             continue
         definitions.append(definition)
         if name:
-            seen.add(name)
+            seen.add(key)
 
     if sort_schema:
         definitions = [
