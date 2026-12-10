@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { promises as fs, readdirSync, statSync } from "node:fs";
+import { existsSync, promises as fs, readdirSync, statSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import * as os from "node:os";
@@ -317,6 +317,28 @@ export async function runProcess(
     );
   }
   return handle.exited;
+}
+
+export async function assertPythonAvailable(): Promise<void> {
+  if (!existsSync(PYTHON_BIN)) {
+    throw new Error(
+      `E2E Python interpreter not found at ${PYTHON_BIN}.\n` +
+        `Create it with:\n` +
+        `  cd packages/python && uv venv && uv pip install -e ".[dev]"\n` +
+        `Or set SDL_BRIDGE_PYTHON to an interpreter that has sdl-bridge installed.`,
+    );
+  }
+  const result = await runProcess(PYTHON_BIN, ["-c", "import sdl_bridge"], {
+    timeoutMs: 15_000,
+  });
+  if (result.code !== 0) {
+    throw new Error(
+      `E2E Python interpreter ${PYTHON_BIN} cannot import sdl_bridge.\n` +
+        `Install it with:\n` +
+        `  cd packages/python && uv pip install -e ".[dev]"\n` +
+        `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
+    );
+  }
 }
 
 export function runPythonCli(

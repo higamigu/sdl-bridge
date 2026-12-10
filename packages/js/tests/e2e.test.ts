@@ -5,6 +5,7 @@ import {
   E2EContext,
   REPO_ROOT,
   SseClient,
+  assertPythonAvailable,
   copyDirectory,
   createTempDirectory,
   ensureCliBuilt,
@@ -106,6 +107,7 @@ describe("cross-language end-to-end acceptance matrix", () => {
   const ctx = new E2EContext();
 
   beforeAll(async () => {
+    await assertPythonAvailable();
     await ensureCliBuilt();
   }, 120_000);
 
