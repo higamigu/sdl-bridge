@@ -113,8 +113,9 @@ function resolveOutputPath(workingDir: string, filename: string): string {
 /**
  * Run `@graphql-codegen/cli` in memory (`generate(config, false)`) and return
  * every emitted file without touching the filesystem. The resolved SDL staging
- * path is always injected as `schema`; `configFile` contents are preserved
- * apart from that override.
+ * path is always injected as `schema`; when `clientSchema` is set it is appended
+ * as a second schema pointer. `configFile` contents are preserved apart from
+ * that override.
  */
 export async function generateCodegen(
   options: CodegenRunOptions,
