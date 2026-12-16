@@ -136,8 +136,11 @@ def test_render_artifacts_raises_on_invalid_documents(consumer_project, fake_ups
 
     config = setup(consumer_project, fake_upstream)
     consumer_project.write("app/client.py", 'gql("query Bad { nope }")\n')
-    with pytest.raises(CodegenError):
+    with pytest.raises(CodegenError) as excinfo:
         render_artifacts(config, config.sources["up"], SDL)
+    message = str(excinfo.value)
+    assert "Cannot generate types: 1 invalid document(s)" in message
+    assert "app/client.py:1" in message and "nope" in message
 
 
 def test_render_artifacts_empty_without_codegen(consumer_project, fake_upstream):
@@ -335,3 +338,44 @@ def test_unexpected_error_in_one_source_does_not_stop_the_next(
     outcomes = sync_sources(config, environ={})
     assert [(o.source, o.status) for o in outcomes] == [("first", "failed"), ("second", "updated")]
     assert "IncompleteRead" in outcomes[0].message
+
+
+def test_non_forced_503_fails_source_and_keeps_files(consumer_project, fake_upstream):
+    config = setup(consumer_project, fake_upstream)
+    sync_sources(config, environ={})
+    lock_before = config.lockfile.read_bytes()
+    fake_upstream.schema_status = 503
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "failed" and "503" in outcome.message
+    assert config.lockfile.read_bytes() == lock_before
+
+
+def test_unconditional_refetch_answering_304_is_a_connector_error(
+    consumer_project, fake_upstream, monkeypatch
+):
+    from sdl_bridge.consumer import sync as sync_module
+
+    config = setup(consumer_project, fake_upstream)
+    sync_sources(config, environ={})
+    (consumer_project.root / "schema/up.graphql").unlink()  # forces the refetch path
+    monkeypatch.setattr(sync_module, "fetch_sdl", lambda *a, **k: None)
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "failed"
+    assert "304 Not Modified to an unconditional request" in outcome.message
+
+
+def test_sync_discovers_documents_once_per_source(
+    consumer_project, fake_upstream, monkeypatch
+):
+    from sdl_bridge.consumer import sync as sync_module
+
+    config = setup(consumer_project, fake_upstream)
+    calls: list[str] = []
+    real = sync_module.discover_documents
+    monkeypatch.setattr(
+        sync_module,
+        "discover_documents",
+        lambda *a, **k: calls.append("d") or real(*a, **k),
+    )
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "updated" and calls == ["d"]

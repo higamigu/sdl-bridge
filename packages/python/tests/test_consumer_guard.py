@@ -269,3 +269,139 @@ def test_artifact_codegen_failure_is_runtime_error(synced_project, monkeypatch):
     [diag] = report.diagnostics
     assert diag.code == "RUNTIME_ERROR"
     assert diag.message.startswith('Failed to generate codegen artifacts for source "up"')
+
+
+def test_unreadable_generated_artifact_is_per_file_runtime_error(synced_project):
+    synced_project.types.unlink()
+    synced_project.types.mkdir()  # a directory where the file should be -> OSError
+    report = run_check(
+        synced_project.config, stale_policy="off", artifacts=True, tamper_check=False
+    )
+    [diag] = report.diagnostics
+    assert diag.code == "RUNTIME_ERROR" and diag.severity == "error"
+    assert diag.source == "up" and diag.file == "src/gen/up_types.py"
+    assert diag.message.startswith(
+        "Failed to read generated artifact src/gen/up_types.py: "
+    )
+
+
+def test_unreadable_artifact_does_not_abort_remaining_files(synced_project, monkeypatch):
+    from sdl_bridge.consumer import guard
+    from sdl_bridge.consumer.sync import RenderResult
+
+    root = synced_project.project.root
+    other = root / "src/gen/other_types.py"
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text("# edited\n", encoding="utf-8")
+    synced_project.types.unlink()
+    synced_project.types.mkdir()
+    monkeypatch.setattr(
+        guard,
+        "render_artifacts",
+        lambda *a, **k: RenderResult(
+            {synced_project.types: b"x", other: b"y"}, []
+        ),
+    )
+    report = run_check(
+        synced_project.config, stale_policy="off", artifacts=True, tamper_check=False
+    )
+    by_file = {d.file: d.code for d in report.diagnostics}
+    assert by_file == {
+        "src/gen/up_types.py": "RUNTIME_ERROR",
+        "src/gen/other_types.py": "STALE_ARTIFACT",
+    }
+
+
+TWO_SOURCES = """
+    [tool.sdl_bridge.sources.bad]
+    source = {{ type = "http", url = "{url}" }}
+    documents = ["app/**/*.py"]
+    [tool.sdl_bridge.sources.bad.outputs]
+    sdl = {{ path = "schema/bad.graphql" }}
+    [tool.sdl_bridge.sources.good]
+    source = {{ type = "http", url = "{url}" }}
+    documents = ["app/**/*.py"]
+    [tool.sdl_bridge.sources.good.outputs]
+    sdl = {{ path = "schema/good.graphql" }}
+"""
+
+
+@pytest.fixture
+def two_source_config(consumer_project, fake_upstream):
+    fake_upstream.sdl = SDL
+    consumer_project.write_pyproject(TWO_SOURCES.format(url=fake_upstream.url))
+    consumer_project.write("app/client.py", 'gql("query Ping { ping }")\n')
+    config = load_consumer_config()
+    assert [o.status for o in sync_sources(config, environ={})] == ["updated", "updated"]
+    return config
+
+
+def test_runtime_error_in_one_source_does_not_stop_others(two_source_config, monkeypatch):
+    from sdl_bridge.consumer import guard
+
+    real = guard.validate_source
+
+    def flaky(config, source):
+        if source.name == "bad":
+            raise RuntimeError("kaboom")
+        return real(config, source)
+
+    monkeypatch.setattr(guard, "validate_source", flaky)
+    good = two_source_config.config_dir / "schema/good.graphql"
+    good.write_bytes(good.read_bytes() + b"# edited\n")
+    report = run_check(two_source_config, stale_policy="off")
+    by_source = {(d.source, d.code) for d in report.diagnostics}
+    assert by_source == {("bad", "RUNTIME_ERROR"), ("good", "TAMPERED_ARTIFACT")}
+    [runtime] = [d for d in report.diagnostics if d.code == "RUNTIME_ERROR"]
+    assert runtime.message == "RuntimeError: kaboom"
+
+
+def test_names_selects_only_named_sources(two_source_config):
+    for name in ("bad", "good"):
+        path = two_source_config.config_dir / f"schema/{name}.graphql"
+        path.write_bytes(path.read_bytes() + b"# x\n")
+    report = run_check(two_source_config, names=["good"], stale_policy="off")
+    assert {d.source for d in report.diagnostics} == {"good"}
+    assert set(report.sources) == {"good"}
+
+
+def test_health_initializing_is_source_health_error(synced_project):
+    synced_project.upstream.health_status = "initializing"
+    strict = run_check(synced_project.config, stale_policy="strict")
+    [diag] = [d for d in strict.diagnostics if d.code == "SOURCE_HEALTH_ERROR"]
+    assert diag.severity == "error" and "initializing" in diag.message
+    assert strict.exit_code == 4
+    warn = run_check(synced_project.config, stale_policy="warn")
+    assert codes(warn) == [("SOURCE_HEALTH_ERROR", "warning")]
+    assert warn.exit_code == 0
+
+
+def test_health_hash_drift_reports_a_single_stale_source(synced_project):
+    synced_project.upstream.sdl = SDL + b"\n# drift\n"
+    report = run_check(synced_project.config, stale_policy="strict")
+    stale = [d for d in report.diagnostics if d.code == "STALE_SOURCE"]
+    assert len(stale) == 1 and "health hash" in stale[0].message
+
+
+def test_ci_flag_probes_the_ci_source(consumer_project, fake_upstream, tmp_path):
+    import json
+
+    fake_upstream.sdl = SDL
+    ci_sdl = tmp_path / "ci.graphql"
+    ci_sdl.write_bytes(SDL + b"\n# ci drift\n")
+    consumer_project.write_pyproject(
+        f"""
+        [tool.sdl_bridge.sources.up]
+        source = {{ type = "http", url = "{fake_upstream.url}" }}
+        ci_source = {{ type = "file", path = {json.dumps(str(ci_sdl))} }}
+        documents = ["app/**/*.py"]
+        [tool.sdl_bridge.sources.up.outputs]
+        sdl = {{ path = "schema/up.graphql" }}
+        """
+    )
+    consumer_project.write("app/client.py", 'gql("query Ping { ping }")\n')
+    config = load_consumer_config()
+    sync_sources(config, environ={})
+    assert run_check(config, stale_policy="strict").diagnostics == []
+    report = run_check(config, stale_policy="strict", ci=True)
+    assert codes(report) == [("STALE_SOURCE", "error")]
