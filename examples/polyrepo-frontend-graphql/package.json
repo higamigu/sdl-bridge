@@ -9,8 +9,8 @@
     "validate": "sdl-bridge validate"
   },
   "devDependencies": {
-    "@sdl-bridge/cli": "^0.1.0",
-    "@sdl-bridge/core": "^0.1.0",
+    "@sdl-bridge/cli": "^0.2.1",
+    "@sdl-bridge/core": "^0.2.1",
     "@types/node": "^22.10.0",
     "typescript": "^5.7.0"
   }
