@@ -253,7 +253,9 @@ For each **named** operation `OpName`:
 
 Shared types: input objects become `TypedDict`s; enums become `Literal[...]`
 aliases. Nested selections become their own `TypedDict`s with deterministic
-names derived from the operation name and field path.
+names derived from the operation name and field path (`QueryResult_a_b`);
+when two paths would yield the same name (`a_b` vs `a { b }`), the later one in
+traversal order gets a numeric suffix (`QueryResult_a_b_2`).
 
 Scalars: `ID`/`String` → `str`, `Int` → `int`, `Float` → `float`,
 `Boolean` → `bool`; custom scalars use the `scalars` map and default to `Any`

@@ -6,7 +6,7 @@
   types: [python]
 - id: sdl-bridge-consumer-check
   name: Validate GraphQL operations against consumed schemas
-  entry: sdl-bridge consumer check
+  entry: sdl-bridge consumer check --offline
   language: python
   pass_filenames: false
   types_or: [python, graphql]

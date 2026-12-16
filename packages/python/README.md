@@ -86,7 +86,7 @@ repos:
     hooks:
       - id: sdl-bridge-consumer-check
         name: Validate GraphQL operations against consumed schemas
-        entry: sdl-bridge consumer check
+        entry: sdl-bridge consumer check --offline
         language: system
         pass_filenames: false
         types_or: [python, graphql]

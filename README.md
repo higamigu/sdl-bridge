@@ -170,7 +170,7 @@ response: ProductByIdResponse = post_graphql({
 
 **Containers and CI.** `serve` binds to loopback; for another container to reach the upstream service, start it with `--host 0.0.0.0 --allow-remote` (dev only) and use its network name in `source.url`. CI usually cannot reach a dev container: run `sdl-bridge consumer check --offline`, or point `ci_source` at a schema the upstream publishes.
 
-Pre-commit hook and pytest helper. The hook is a `repo: local` hook that runs the `sdl-bridge` installed in your project's dev environment:
+Pre-commit hook and pytest helper. The hook is a `repo: local` hook that runs the `sdl-bridge` installed in your project's dev environment; it passes `--offline` so a commit never fails because the upstream is down (even with `stale_policy = "strict"`):
 
 ```yaml
 repos:
@@ -178,7 +178,7 @@ repos:
     hooks:
       - id: sdl-bridge-consumer-check
         name: Validate GraphQL operations against consumed schemas
-        entry: sdl-bridge consumer check
+        entry: sdl-bridge consumer check --offline
         language: system
         pass_filenames: false
         types_or: [python, graphql]
