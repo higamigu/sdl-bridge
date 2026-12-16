@@ -1,0 +1,125 @@
+name: Release (Python)
+
+# Tag format: py-v<version>, e.g. py-v0.2.2 or py-v0.3.0-rc.1
+# PyPI Trusted Publishing must name this file (release-python.yml) and the
+# `pypi` environment.
+on:
+  push:
+    tags:
+      - "py-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-version:
+    name: Verify tag matches Python package version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check pyproject.toml and _version.py
+        run: |
+          python3 - "${GITHUB_REF_NAME#py-v}" <<'PY'
+          import pathlib, re, sys, tomllib
+
+          expected = sys.argv[1]
+          py_version = tomllib.loads(
+              pathlib.Path("packages/python/pyproject.toml").read_text()
+          )["project"]["version"]
+          assert py_version == expected, f"pyproject.toml version {py_version} != tag {expected}"
+
+          module = pathlib.Path("packages/python/src/sdl_bridge/_version.py").read_text()
+          match = re.search(r'^__version__ = "([^"]+)"$', module, re.MULTILINE)
+          assert match is not None, "could not find __version__ in _version.py"
+          assert match.group(1) == expected, f"_version.py version {match.group(1)} != tag {expected}"
+
+          print(f"Python package version matches tag py-v{expected}")
+          PY
+
+  test-python:
+    name: Test Python
+    needs: verify-version
+    uses: ./.github/workflows/test-python.yml
+
+  # The E2E suite is the only test of the Python server against the real
+  # JS client, so a Python release runs it too.
+  test-js:
+    name: Test JS/TS + E2E
+    needs: verify-version
+    uses: ./.github/workflows/test-js.yml
+
+  build:
+    name: Build wheel & sdist
+    needs: [test-python, test-js]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          cache-dependency-glob: "packages/python/pyproject.toml"
+
+      - name: Build wheel and sdist
+        working-directory: packages/python
+        run: uv build --out-dir dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-dist
+          path: packages/python/dist/*
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Publish to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum -- * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#py-v}"
+          # Notes start at the previous Python tag; before the first py-v tag,
+          # fall back to the last combined v* tag.
+          prev=$(git describe --tags --abbrev=0 --match 'py-v*' "${TAG}^" 2>/dev/null \
+            || git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null \
+            || true)
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "Python $version" --generate-notes)
+          if [ -n "$prev" ]; then args+=(--notes-start-tag "$prev"); fi
+          case "$version" in *-*) args+=(--prerelease) ;; esac
+          gh release create "$TAG" "${args[@]}" release-assets/*

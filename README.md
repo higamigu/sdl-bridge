@@ -288,6 +288,17 @@ pnpm build
 pnpm test
 ```
 
+### Releasing
+
+The Python package and the npm packages are versioned and released independently. They stay compatible through the wire protocol's `protocolVersion`, not through matching package versions.
+
+| Release | Bump the version in | Tag | Workflow |
+| --- | --- | --- | --- |
+| PyPI `sdl-bridge` | `packages/python/pyproject.toml`, `packages/python/src/sdl_bridge/_version.py` | `py-v<version>` | `.github/workflows/release-python.yml` |
+| npm `@sdl-bridge/*` | `package.json` of `core`, `cli` and `unplugin`, and `VERSION` in `packages/js/packages/cli/src/index.ts` | `js-v<version>` | `.github/workflows/release-js.yml` |
+
+Each release workflow checks that the tag matches those versions, then runs the same reusable test workflows CI uses (`test-python.yml`, `test-js.yml`) before publishing. A Python release also runs the JS E2E suite, which exercises the Python server. A version with a `-` suffix (for example `js-v0.3.0-rc.1`) is published as a GitHub pre-release.
+
 See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture and wire protocol specification, and [protocol/v1-schema.json](protocol/v1-schema.json) for the shared JSON Schema.
 
 ---

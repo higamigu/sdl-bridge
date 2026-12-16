@@ -1,0 +1,136 @@
+name: Release (npm)
+
+# Tag format: js-v<version>, e.g. js-v0.2.2 or js-v0.3.0-rc.1
+# npm Trusted Publishing for @sdl-bridge/core, /cli and /unplugin must name
+# this file (release-js.yml) and the `npm` environment.
+on:
+  push:
+    tags:
+      - "js-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-version:
+    name: Verify tag matches JS package versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check package.json files and CLI VERSION constant
+        run: |
+          python3 - "${GITHUB_REF_NAME#js-v}" <<'PY'
+          import json, pathlib, re, sys
+
+          expected = sys.argv[1]
+
+          for pkg in ("core", "cli", "unplugin"):
+              path = pathlib.Path(f"packages/js/packages/{pkg}/package.json")
+              js_version = json.loads(path.read_text())["version"]
+              assert js_version == expected, f"{path} version {js_version} != tag {expected}"
+
+          source = pathlib.Path("packages/js/packages/cli/src/index.ts").read_text()
+          match = re.search(r'^const VERSION = "([^"]+)";$', source, re.MULTILINE)
+          assert match is not None, "could not find VERSION in cli/src/index.ts"
+          assert match.group(1) == expected, f"index.ts VERSION {match.group(1)} != tag {expected}"
+
+          print(f"JS package versions match tag js-v{expected}")
+          PY
+
+  test-js:
+    name: Test JS/TS + E2E
+    needs: verify-version
+    uses: ./.github/workflows/test-js.yml
+
+  build:
+    name: Build & pack npm tarballs
+    needs: test-js
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: "12.28.0"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: packages/js/pnpm-lock.yaml
+
+      - name: Build and pack JS packages
+        working-directory: packages/js
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          mkdir -p release-tarballs
+          pnpm -r --filter "./packages/*" pack --pack-destination "$PWD/release-tarballs"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: js-tarballs
+          path: packages/js/release-tarballs/*.tgz
+
+  publish-npm:
+    name: Stage publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: js-tarballs
+          path: tarballs
+
+      - name: Stage publish @sdl-bridge/* tarballs (Trusted Publishing)
+        run: |
+          for pkg in sdl-bridge-core sdl-bridge-cli sdl-bridge-unplugin; do
+            tgz=$(ls ./tarballs/${pkg}-*.tgz)
+            echo "Staging $tgz..."
+            npm stage publish "$tgz" --access public --provenance
+          done
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: js-tarballs
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum -- * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#js-v}"
+          # Notes start at the previous JS tag; before the first js-v tag,
+          # fall back to the last combined v* tag.
+          prev=$(git describe --tags --abbrev=0 --match 'js-v*' "${TAG}^" 2>/dev/null \
+            || git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null \
+            || true)
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "npm packages $version" --generate-notes)
+          if [ -n "$prev" ]; then args+=(--notes-start-tag "$prev"); fi
+          case "$version" in *-*) args+=(--prerelease) ;; esac
+          gh release create "$TAG" "${args[@]}" release-assets/*
