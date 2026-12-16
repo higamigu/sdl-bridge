@@ -912,7 +912,7 @@ The following refinements were incorporated across `v0.1.x` and `v0.2.0` based o
 
 ## 10. Python Consumer
 
-The `sdl-bridge consumer` group (`sync`, `validate`, `check`) brings the JS consumer's guarantees to Python callers of another service's GraphQL API. Full rationale: [`docs/superpowers/specs/2026-12-16-python-consumer-design.md`](superpowers/specs/2026-12-16-python-consumer-design.md). Code lives in `packages/python/src/sdl_bridge/consumer/`, one module per responsibility (config, diagnostics, formatters, lockfile, sources, documents, validate, codegen, sync, guard, cli).
+The `sdl-bridge consumer` group (`sync`, `validate`, `check`) brings the JS consumer's guarantees to Python callers of another service's GraphQL API. Design summary: [`docs/python-consumer-design.md`](python-consumer-design.md). Code lives in `packages/python/src/sdl_bridge/consumer/`, one module per responsibility (config, diagnostics, formatters, lockfile, sources, documents, validate, codegen, sync, guard, cli).
 
 1. **Configuration (`pyproject.toml`).**
    - `[tool.sdl_bridge]` consumer-wide keys: `lockfile` (default `.sdl-bridge.lock.json`), `stale_policy` (`off | warn | if-reachable | strict`), `tamper_check`. Producer keys are untouched.

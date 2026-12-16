@@ -193,7 +193,7 @@ def test_operations_valid():
     assert_operations_valid()            # or assert_operations_valid("upstream", config_dir=".")
 ```
 
-Details: [DESIGN.md section 10](docs/DESIGN.md) and the [design spec](docs/superpowers/specs/2026-12-16-python-consumer-design.md).
+Details: [DESIGN.md section 10](docs/DESIGN.md) and the [design summary](docs/python-consumer-design.md).
 
 ---
 
