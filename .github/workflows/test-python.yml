@@ -21,10 +21,12 @@ jobs:
             python: "3.10"
             strawberry: "0.328.0"
             graphql: "3.3.0"
+            click: "8.1.8"
           - label: latest
             python: "3.12"
             strawberry: "latest"
             graphql: "latest"
+            click: "latest"
     steps:
       - uses: actions/checkout@v7
 
@@ -38,11 +40,12 @@ jobs:
         env:
           STRAWBERRY_VERSION: ${{ matrix.strawberry }}
           GRAPHQL_VERSION: ${{ matrix.graphql }}
+          CLICK_VERSION: ${{ matrix.click }}
         run: |
           unset VIRTUAL_ENV
           uv venv
           uv pip install -e ".[dev]"
           if [ "$STRAWBERRY_VERSION" != "latest" ]; then
-            uv pip install "strawberry-graphql==$STRAWBERRY_VERSION" "graphql-core==$GRAPHQL_VERSION"
+            uv pip install "strawberry-graphql==$STRAWBERRY_VERSION" "graphql-core==$GRAPHQL_VERSION" "click==$CLICK_VERSION"
           fi
           .venv/bin/pytest -q

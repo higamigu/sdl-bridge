@@ -12,7 +12,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import inspect
+
 import pytest
+from click.testing import CliRunner
+
+
+def make_runner(**kwargs: Any) -> CliRunner:
+    """CliRunner with separate stderr on every supported click version.
+
+    click < 8.2 needs ``mix_stderr=False`` for ``result.stderr``; 8.2 removed the
+    parameter (stderr is always captured separately).
+    """
+    if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters:
+        kwargs.setdefault("mix_stderr", False)
+    return CliRunner(**kwargs)
 
 
 class Project:
