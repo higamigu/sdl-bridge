@@ -50,10 +50,10 @@ def test_unknown_field_maps_to_host_position():
 
 
 def test_syntax_error():
-    [d] = run([doc("query Q {\n  ping\n", line=4, column=7)])
-    assert d.code == "SYNTAX_ERROR" and d.severity == "error"
-    assert d.message == "Syntax Error: Expected Name, found <EOF>."
-    assert (d.line, d.column) == (6, 1)
+    [d] = run([doc("query Q {\n  product(id: ) { id }\n}", line=4, column=7)])
+    assert (d.code, d.severity) == ("SYNTAX_ERROR", "error")
+    assert d.message == "Syntax Error: Unexpected ')'."
+    assert (d.line, d.column) == (5, 15)
 
 
 def test_fragment_from_another_document_is_unknown_fragment():
