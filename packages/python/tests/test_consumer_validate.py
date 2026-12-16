@@ -52,7 +52,8 @@ def test_unknown_field_maps_to_host_position():
 def test_syntax_error():
     [d] = run([doc("query Q {\n  ping\n", line=4, column=7)])
     assert d.code == "SYNTAX_ERROR" and d.severity == "error"
-    assert d.line is not None and d.line >= 4
+    assert d.message == "Syntax Error: Expected Name, found <EOF>."
+    assert (d.line, d.column) == (6, 1)
 
 
 def test_fragment_from_another_document_is_unknown_fragment():
@@ -75,7 +76,10 @@ def test_fragment_defined_twice_in_one_document_is_reported():
         "fragment P on Product { id } fragment P on Product { id } "
         "query A { product(id: 1) { ...P } }"
     )
-    assert errors(run([d]))
+    [x] = errors(run([d]))
+    assert x.code == "INVALID_OPERATION"
+    assert x.message == "There can be only one fragment named 'P'."
+    assert (x.line, x.column) == (1, 10)
 
 
 def test_fragment_on_unknown_type_reported_even_if_unused():
@@ -130,7 +134,9 @@ def test_require_named_operations():
     diagnostics = run([doc("query { ping }")], require_named_operations=True)
     [d] = diagnostics
     assert d.code == "INVALID_OPERATION" and d.severity == "error"
-    assert "requireNamedOperations" in d.message or "named" in d.message
+    assert d.message.startswith("Anonymous operations are not allowed because")
+    assert "validation.require_named_operations" in d.message
+    assert (d.line, d.column) == (1, 1)
     assert run([doc("query Q { ping }")], require_named_operations=True) == []
 
 
@@ -228,3 +234,10 @@ def test_validate_all_selects_sources(consumer_project):
     consumer_project.write("schema/up.graphql", SDL)
     report = validate_all(load_consumer_config(), ["up"])
     assert list(report.sources) == ["up"]
+
+
+def test_non_executable_definitions_are_invalid_operations():
+    [d] = run([doc("type Foo { a: Int }", file="s.graphql", line=2, column=3)])
+    assert (d.code, d.severity, d.file) == ("INVALID_OPERATION", "error", "s.graphql")
+    assert d.message == "The 'Foo' definition is not executable."
+    assert (d.line, d.column) == (2, 3)

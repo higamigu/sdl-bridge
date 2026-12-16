@@ -27,6 +27,7 @@ from graphql import (
     visit,
 )
 from graphql.validation import (
+    ExecutableDefinitionsRule,
     KnownFragmentNamesRule,
     LoneAnonymousOperationRule,
     NoUnusedFragmentsRule,
@@ -247,7 +248,7 @@ def _validate_document(
             fragments.setdefault(definition.name.value, definition)
 
     out: list[Diagnostic] = []
-    for error in validate(schema, parsed, [UniqueFragmentNamesRule]):
+    for error in validate(schema, parsed, [ExecutableDefinitionsRule, UniqueFragmentNamesRule]):
         out.append(
             _diagnostic(
                 "INVALID_OPERATION",
