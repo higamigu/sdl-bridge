@@ -169,12 +169,8 @@ def _fetch(
     if payload is not None:
         return payload
     assert entry is not None
-    shown = display_path(config.config_dir, snapshot)
     disk = _read_optional(snapshot)
-    if disk is not None and (
-        hash_bytes(disk) == entry.sdl_hash
-        or (shown in entry.artifacts and hash_artifact(disk) == entry.artifacts[shown])
-    ):
+    if disk is not None and hash_bytes(disk) == entry.sdl_hash:
         return SdlPayload(disk, entry.sdl_hash)
     refetched = fetch_sdl(endpoint, config.config_dir, environ=environ)
     if refetched is None:  # pragma: no cover - no If-None-Match was sent

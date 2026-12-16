@@ -253,3 +253,17 @@ def test_failure_does_not_stop_other_sources(consumer_project, fake_upstream):
     outcomes = sync_sources(config, environ={})
     assert [(o.source, o.status) for o in outcomes] == [("bad", "failed"), ("good", "updated")]
     assert [o.source for o in sync_sources(config, names=["good"], environ={})] == ["good"]
+
+
+@pytest.mark.parametrize("edit", [lambda b: b.replace(b"\n", b"\r\n"), lambda b: b + b"# x\n"])
+def test_modified_snapshot_on_304_is_restored(consumer_project, fake_upstream, edit):
+    config = setup(consumer_project, fake_upstream)
+    sync_sources(config, environ={})
+    snapshot = consumer_project.root / "schema/up.graphql"
+    snapshot.write_bytes(edit(SDL))
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "updated"
+    assert snapshot.read_bytes() == SDL
+    assert read_lockfile(config.lockfile)["up"].sdl_hash == hash_bytes(SDL)
+    [again] = sync_sources(config, environ={})
+    assert again.status == "unchanged"
