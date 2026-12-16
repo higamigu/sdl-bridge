@@ -319,3 +319,36 @@ def test_type_definition_mixed_with_operation_is_reported():
     [d] = run([doc("type Foo { a: Int } query Q { ping }")])
     assert (d.code, d.severity, d.line, d.column) == ("INVALID_OPERATION", "error", 1, 1)
     assert d.message == "The 'Foo' definition is not executable."
+
+
+def test_semantically_invalid_snapshot_is_sdl_invalid(tmp_path):
+    bad = tmp_path / "bad.graphql"
+    bad.write_text("type Query { a: Nope }", encoding="utf-8")
+    schema, [d] = load_snapshot_schema(bad, source_name="up", config_dir=tmp_path)
+    assert schema is None
+    assert (d.code, d.severity, d.file) == ("SDL_INVALID", "error", "bad.graphql")
+    assert "not a valid GraphQL schema" in d.message
+
+
+def test_semantically_invalid_snapshot_does_not_drop_other_sources(consumer_project):
+    consumer_project.write_pyproject(
+        """
+        [tool.sdl_bridge.sources.bad]
+        source = { type = "http", url = "http://127.0.0.1:1/" }
+        documents = ["bad/**/*.py"]
+        [tool.sdl_bridge.sources.bad.outputs]
+        sdl = { path = "schema/bad.graphql" }
+        [tool.sdl_bridge.sources.good]
+        source = { type = "http", url = "http://127.0.0.1:1/" }
+        documents = ["good/**/*.py"]
+        [tool.sdl_bridge.sources.good.outputs]
+        sdl = { path = "schema/good.graphql" }
+        """
+    )
+    consumer_project.write("schema/bad.graphql", "type Query { a: Nope }")
+    consumer_project.write("schema/good.graphql", SDL)
+    consumer_project.write("bad/a.py", 'gql("query Q { a }")\n')
+    consumer_project.write("good/a.py", 'gql("query Q { nope }")\n')
+    report = validate_all(load_consumer_config())
+    assert [d.code for d in report.sources["bad"].diagnostics] == ["SDL_INVALID"]
+    assert [d.code for d in report.sources["good"].diagnostics] == ["INVALID_OPERATION"]
