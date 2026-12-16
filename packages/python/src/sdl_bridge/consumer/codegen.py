@@ -14,6 +14,7 @@ from typing import Any
 
 from graphql import (
     FieldNode,
+    FragmentDefinitionNode,
     FragmentSpreadNode,
     GraphQLEnumType,
     GraphQLInputObjectType,
@@ -22,6 +23,7 @@ from graphql import (
     GraphQLObjectType,
     GraphQLScalarType,
     GraphQLSchema,
+    is_abstract_type,
     InlineFragmentNode,
     OperationDefinitionNode,
     OperationType,
@@ -95,27 +97,31 @@ class _Generator:
         self.imports: set[str] = {"TypedDict", "Any"}
         self._uses_literal = False
         self._uses_not_required = False
+        self.fragments: dict[str, FragmentDefinitionNode] = {}
 
     # -- driver ---------------------------------------------------------
 
     def run(self, documents: Sequence[ExtractedDocument]) -> CodegenResult:
-        operations: list[tuple[str, OperationDefinitionNode]] = []
+        operations: list[tuple[str, OperationDefinitionNode, dict[str, FragmentDefinitionNode]]] = []
         for doc in documents:
             ast = parse(doc.text)
+            fragments = {
+                d.name.value: d for d in ast.definitions if isinstance(d, FragmentDefinitionNode)
+            }
             for definition in ast.definitions:
                 if not isinstance(definition, OperationDefinitionNode):
                     continue
                 if definition.name is None:
                     self._skip_anonymous(doc, definition)
                     continue
-                operations.append((definition.name.value, definition))
+                operations.append((definition.name.value, definition, fragments))
         operations.sort(key=lambda item: item[0])
 
         self._claim("GraphQLError", "the built-in GraphQL error type")
         error_blocks = self._typed_dict("GraphQLError", _GRAPHQL_ERROR_FIELDS)
 
         op_blocks: list[_Block] = []
-        for name, node in operations:
+        for name, node, self.fragments in operations:
             op_blocks.extend(self._operation(name, node))
 
         # Input types may reference further inputs and enums: resolve to a fixpoint.
@@ -279,7 +285,11 @@ class _Generator:
             return resolve_object(type_), True
         if isinstance(type_, GraphQLScalarType):
             return self._scalar_text(type_.name), False
-        raise NotImplementedError(f"abstract type {type_} is added with fragments support")
+        assert is_abstract_type(type_)
+        members = sorted(self.schema.get_possible_types(type_), key=lambda t: t.name)
+        if not members:
+            return "Any", False
+        return " | ".join(resolve_object(member, member.name) for member in members), True
 
     # -- definitions ----------------------------------------------------
 
@@ -341,18 +351,46 @@ class _Generator:
 
     def _collect(
         self, selection_sets: list[SelectionSetNode], parent: GraphQLObjectType
-    ) -> dict[str, list[FieldNode]]:
-        """Group selected fields by response key (Task 8 adds spreads here)."""
-        grouped: dict[str, list[FieldNode]] = {}
-        for selection_set in selection_sets:
+    ) -> dict[str, tuple[list[FieldNode], bool]]:
+        """Group fields selected for ``parent`` by response key.
+
+        Returns key -> (field nodes, optional). A key is optional only when every
+        selection of it sits under ``@include``/``@skip`` (on itself or a fragment).
+        """
+        grouped: dict[str, tuple[list[FieldNode], bool]] = {}
+
+        def applies(condition: Any) -> bool:
+            if condition is None:
+                return True
+            cond_type = type_from_ast(self.schema, condition)
+            if cond_type is None:
+                return False
+            if cond_type == parent:
+                return True
+            return is_abstract_type(cond_type) and self.schema.is_sub_type(cond_type, parent)
+
+        def walk(selection_set: SelectionSetNode, conditional: bool, active: tuple[str, ...]) -> None:
             for selection in selection_set.selections:
-                if isinstance(selection, (FragmentSpreadNode, InlineFragmentNode)):
-                    raise NotImplementedError("fragments are added in a later step")
-                assert isinstance(selection, FieldNode)
-                if selection.directives:
-                    raise NotImplementedError("@include/@skip are added in a later step")
-                key = selection.alias.value if selection.alias else selection.name.value
-                grouped.setdefault(key, []).append(selection)
+                here = conditional or _is_conditional(selection)
+                if isinstance(selection, FieldNode):
+                    key = selection.alias.value if selection.alias else selection.name.value
+                    nodes, optional = grouped.get(key, ([], True))
+                    nodes.append(selection)
+                    grouped[key] = (nodes, optional and here)
+                elif isinstance(selection, InlineFragmentNode):
+                    if applies(selection.type_condition):
+                        walk(selection.selection_set, here, active)
+                else:
+                    assert isinstance(selection, FragmentSpreadNode)
+                    name = selection.name.value
+                    fragment = self.fragments.get(name)
+                    if fragment is None or name in active:  # unreachable after validation
+                        continue
+                    if applies(fragment.type_condition):
+                        walk(fragment.selection_set, here, (*active, name))
+
+        for selection_set in selection_sets:
+            walk(selection_set, False, ())
         return grouped
 
     def _object(
@@ -363,22 +401,31 @@ class _Generator:
     ) -> list[_Block]:
         blocks: list[_Block] = [("", False)]  # reserved: parent before children
         fields: list[_Field] = []
-        for key, nodes in self._collect(selection_sets, parent).items():
+        for key, (nodes, optional) in self._collect(selection_sets, parent).items():
             field_name = nodes[0].name.value
             if field_name == "__typename":
                 self._uses_literal = True
-                fields.append((key, f'Literal["{parent.name}"]', False, False))
+                fields.append((key, f'Literal["{parent.name}"]', False, optional))
                 continue
             field = parent.fields[field_name]
             children = [n.selection_set for n in nodes if n.selection_set is not None]
 
-            def resolve(obj: GraphQLObjectType, key: str = key, children: Any = children) -> str:
-                child_name = f"{name}_{key}"
+            def resolve(
+                obj: GraphQLObjectType,
+                suffix: str = "",
+                key: str = key,
+                children: Any = children,
+            ) -> str:
+                child_name = f"{name}_{key}" + (f"_{suffix}" if suffix else "")
                 self._claim(child_name, f"nested result of {name}")
                 blocks.extend(self._object(child_name, obj, children))
                 return child_name
 
             text, generated = self._output_type(field.type, resolve)
-            fields.append((key, text, generated, False))
+            fields.append((key, text, generated, optional))
         blocks[0:1] = self._typed_dict(name, fields)
         return blocks
+
+
+def _is_conditional(selection: Any) -> bool:
+    return any(d.name.value in ("include", "skip") for d in selection.directives or ())

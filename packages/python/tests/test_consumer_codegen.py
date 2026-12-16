@@ -222,7 +222,87 @@ def test_nested_result_types_and_aliases_depth_first():
     assert '"l": "list[QResult_x_l | None] | None"' in text
 
 
-def test_fragments_not_implemented_yet():
-    sdl = "type Query { a: Int }"
-    with pytest.raises(NotImplementedError):
-        gen(sdl, "query Q { ...F } fragment F on Query { a }")
+UNION_SDL = """
+union SearchResult = Author | Book
+interface Node { id: ID! }
+type Author implements Node { id: ID! name: String! }
+type Book implements Node { id: ID! title: String! }
+type Query { search(q: String!): [SearchResult!]! node(id: ID!): Node }
+"""
+
+
+def test_union_members():
+    op = "query Search($q: String!) { search(q: $q) { __typename ... on Book { title } ... on Author { name } } }"
+    text = gen(UNION_SDL, op).text
+    assert '"search": "list[SearchResult_search_Author | SearchResult_search_Book]",' in text
+    assert (
+        'SearchResult_search_Book = TypedDict("SearchResult_search_Book", {\n'
+        '    "__typename": Literal["Book"],\n    "title": str,\n})'
+    ) in text
+    assert '"__typename": Literal["Author"],\n    "name": str,' in text
+    assert "title" not in text.split("SearchResult_search_Author = ")[1].split("\n\n")[0]
+
+
+def test_interface_common_fields_in_every_member():
+    text = gen(UNION_SDL, "query N { node(id: \"1\") { id ... on Book { title } } }").text
+    assert '"node": "NResult_node_Author | NResult_node_Book | None"' in text
+    assert 'NResult_node_Author = TypedDict("NResult_node_Author", {\n    "id": str,\n})' in text
+    assert 'NResult_node_Book = TypedDict("NResult_node_Book", {\n    "id": str,\n    "title": str,\n})' in text
+
+
+def test_interface_fragment_applies_to_implementers_only():
+    sdl = UNION_SDL + "type Other { x: Int } union U = Author | Other extend type Query { u: U }"
+    text = gen(sdl, "query Q { u { ... on Node { id } ... on Other { x } } }").text
+    assert 'QResult_u_Author = TypedDict("QResult_u_Author", {\n    "id": str,\n})' in text
+    assert 'QResult_u_Other = TypedDict("QResult_u_Other", {\n    "x": int | None,\n})' in text
+
+
+def test_named_fragment_inlined():
+    op = "query Q { node(id: \"1\") { id ...B } } fragment B on Book { title }"
+    text = gen(UNION_SDL, op).text
+    assert 'QResult_node_Book = TypedDict("QResult_node_Book", {\n    "id": str,\n    "title": str,\n})' in text
+    assert "title" not in text.split("QResult_node_Author = ")[1].split("\n\n")[0]
+
+
+def test_same_type_fragments_merge_into_parent_keys():
+    sdl = "type A { a: Int! b: Int! c: Int! } type Query { x: A! }"
+    op = "query Q { x { a ...F ... on A { c a } } } fragment F on A { b a }"
+    text = gen(sdl, op).text
+    assert 'QResult_x = TypedDict("QResult_x", {\n    "a": int,\n    "b": int,\n    "c": int,\n})' in text
+
+
+def test_nested_selection_inside_member_extends_member_name():
+    sdl = "type B { t: String! } type C { n: Int! } type D { c: C! } union U = B | D type Query { u: U! }"
+    text = gen(sdl, "query Q { u { ... on D { c { n } } } }").text
+    assert 'QResult_u_D = TypedDict("QResult_u_D", {\n    "c": "QResult_u_D_c",\n})' in text
+    assert 'QResult_u_D_c = TypedDict("QResult_u_D_c", {\n    "n": int,\n})' in text
+
+
+def test_include_skip_make_key_optional():
+    sdl = "type Query { name: String! age: Int! }"
+    text = gen(sdl, "query Q($x: Boolean!) { name @include(if: $x) age @skip(if: $x) }").text
+    assert '"name": NotRequired[str],' in text
+    assert '"age": NotRequired[int],' in text
+
+
+def test_conditional_fragment_makes_contributed_keys_optional_unless_required_elsewhere():
+    sdl = "type Query { a: Int! b: Int! c: Int! }"
+    op = "query Q($x: Boolean!) { a ... @include(if: $x) { a b } ...F @skip(if: $x) } fragment F on Query { c }"
+    text = gen(sdl, op).text
+    assert '"a": int,' in text
+    assert '"b": NotRequired[int],' in text
+    assert '"c": NotRequired[int],' in text
+
+
+def test_union_module_executes_on_310_split_form():
+    op = (
+        "query Q($x: Boolean!) { search(q: \"a\") { __typename ... on Book { title @include(if: $x) } "
+        "... on Author { name } } }"
+    )
+    text = gen(UNION_SDL, op, min_python=(3, 10)).text
+    assert "NotRequired" not in text
+    namespace: dict = {}
+    exec(compile(text, "types.py", "exec"), namespace)
+    assert set(namespace["QResult_search_Book"].__annotations__) == {"__typename", "title"}
+    assert namespace["QResult_search_Book"].__optional_keys__ == {"title"}
+    assert namespace["QResult_search_Author"].__required_keys__ == {"__typename", "name"}
