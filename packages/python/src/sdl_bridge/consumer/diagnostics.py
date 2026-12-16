@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -135,9 +135,12 @@ def build_report(
     sources: dict[str, SourceReport], extra: Iterable[Diagnostic] = ()
 ) -> Report:
     diagnostics = list(extra)
-    for source_report in sources.values():
-        source_report.ok = not any(d.severity == "error" for d in source_report.diagnostics)
+    resolved: dict[str, SourceReport] = {}
+    for name, source_report in sources.items():
+        ok = not any(d.severity == "error" for d in source_report.diagnostics)
+        resolved[name] = replace(source_report, ok=ok, diagnostics=list(source_report.diagnostics))
         diagnostics.extend(source_report.diagnostics)
+    sources = resolved
     exit_code = compute_exit_code(diagnostics)
     return Report(
         ok=exit_code == EXIT_OK,

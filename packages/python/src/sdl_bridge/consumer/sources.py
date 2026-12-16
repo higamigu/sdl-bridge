@@ -289,5 +289,6 @@ def probe_source(
         payload = fetch_sdl(endpoint, config_dir, environ=environ, timeout_s=timeout_s)
     except ConnectorError as exc:
         return Probe(reachable=False, error=str(exc))
-    assert payload is not None
+    if payload is None:
+        raise ConnectorError("Unexpected empty response while probing a non-HTTP source")
     return Probe(reachable=True, hash=payload.hash)

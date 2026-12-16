@@ -84,17 +84,17 @@ def test_unknown_key_in_source_is_error(consumer_project):
 
 
 @pytest.mark.parametrize(
-    "bad",
+    ("bad", "message"),
     [
-        "missing documents",
-        "empty documents",
-        "no outputs",
-        "stale_policy = 'sometimes'",
-        "source type 'ftp'",
-        "rules value 'loud'",
+        ("missing documents", "missing required key 'documents'"),
+        ("empty documents", "documents must be a list of non-empty strings"),
+        ("no outputs", "must define at least one of sdl, codegen or custom"),
+        ("stale_policy = 'sometimes'", "stale_policy must be one of"),
+        ("source type 'ftp'", "type must be one of 'http', 'file' or 'command'"),
+        ("rules value 'loud'", r"rules\.no_unused_fragments must be one of"),
     ],
 )
-def test_invalid_configs_rejected(consumer_project, bad):
+def test_invalid_configs_rejected(consumer_project, bad, message):
     text = {
         "missing documents": MINIMAL.replace('documents = ["app/**/*.py"]\n', ""),
         "empty documents": MINIMAL.replace(
@@ -111,7 +111,7 @@ def test_invalid_configs_rejected(consumer_project, bad):
         + '[tool.sdl_bridge.validation]\nrules = { no_unused_fragments = "loud" }\n',
     }[bad]
     consumer_project.write_pyproject(text)
-    with pytest.raises(ConfigError):
+    with pytest.raises(ConfigError, match=message):
         load_consumer_config()
 
 
@@ -191,3 +191,118 @@ def test_selected_unknown_name_is_error(consumer_project):
     assert [s.name for s in config.selected(["upstream"])] == ["upstream"]
     with pytest.raises(ConfigError, match="nope"):
         config.selected(["nope"])
+
+
+def test_validation_rules_override_defaults(consumer_project):
+    consumer_project.write_pyproject(
+        MINIMAL
+        + "[tool.sdl_bridge.validation]\n"
+        'call_names = ["q"]\nfail_on_warnings = true\nrequire_named_operations = true\n'
+        'rules = { no_unused_fragments = "error", lone_anonymous_operation = "off", '
+        'unique_operation_names = "warn" }\n'
+    )
+    validation = load_consumer_config().validation
+    assert validation.call_names == ("q",)
+    assert validation.fail_on_warnings is True and validation.require_named_operations is True
+    assert validation.no_unused_fragments == "error"
+    assert validation.lone_anonymous_operation == "off"
+    assert validation.unique_operation_names == "warn"
+
+
+def test_partial_rules_keep_other_defaults(consumer_project):
+    consumer_project.write_pyproject(
+        MINIMAL + '[tool.sdl_bridge.validation]\nrules = { no_unused_fragments = "off" }\n'
+    )
+    validation = load_consumer_config().validation
+    assert validation.no_unused_fragments == "off"
+    assert validation.lone_anonymous_operation == "error"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "key"),
+    [
+        ("", "[tool.sdl_bridge.validation]\nbogus = 1\n", r"validation\]\.bogus"),
+        (
+            "",
+            "[tool.sdl_bridge.validation.rules]\nbogus = 'off'\n",
+            r"validation\]\.rules\.bogus",
+        ),
+        (
+            'sdl = { path = "app/clients/upstream/schema.graphql" }',
+            'sdl = { path = "s.graphql", extra = 1 }',
+            r"outputs\.sdl\.extra",
+        ),
+        (
+            'sdl = { path = "app/clients/upstream/schema.graphql" }',
+            'bogus = {}',
+            r"outputs\.bogus",
+        ),
+    ],
+)
+def test_unknown_keys_rejected_in_nested_tables(consumer_project, old, new, key):
+    text = MINIMAL.replace(old, new) if old else MINIMAL + new
+    consumer_project.write_pyproject(text)
+    with pytest.raises(ConfigError, match=f"Unknown key .*{key}"):
+        load_consumer_config()
+
+
+def test_unknown_key_in_endpoint_rejected(consumer_project):
+    consumer_project.write_pyproject(
+        MINIMAL.replace('type = "http",', 'type = "http", bogus = 1,')
+    )
+    with pytest.raises(ConfigError, match=r"source\.bogus"):
+        load_consumer_config()
+
+
+def test_timeout_ms_accepted(consumer_project):
+    consumer_project.write_pyproject(MINIMAL.replace('type = "http",', 'type = "http", timeout_ms = 2500,'))
+    endpoint = load_consumer_config().sources["upstream"].source
+    assert endpoint.timeout_ms == 2500
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "1.5", "true", '"100"'])
+def test_timeout_ms_must_be_positive_integer(consumer_project, value):
+    consumer_project.write_pyproject(
+        MINIMAL.replace('type = "http",', f'type = "http", timeout_ms = {value},')
+    )
+    with pytest.raises(ConfigError, match="timeout_ms must be a positive integer"):
+        load_consumer_config()
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ("lockfile = 5", "lockfile must be a non-empty string"),
+        ('lockfile = ""', "lockfile must be a non-empty string"),
+        ('tamper_check = "yes"', "tamper_check must be a boolean"),
+    ],
+)
+def test_wrongly_typed_top_level_keys(consumer_project, line, message):
+    consumer_project.write_pyproject(
+        MINIMAL.replace('target = "app.schema:schema"', f'target = "app.schema:schema"\n{line}')
+    )
+    with pytest.raises(ConfigError, match=message):
+        load_consumer_config()
+
+
+def test_missing_pyproject_is_error(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ConfigError, match="No pyproject.toml found"):
+        load_consumer_config(tmp_path)
+
+
+def test_invalid_toml_is_config_error(consumer_project):
+    consumer_project.write_pyproject("[tool.sdl_bridge\n")
+    with pytest.raises(ConfigError, match="Invalid TOML"):
+        load_consumer_config()
+
+
+def test_empty_command_cwd_means_config_dir_as_in_js(consumer_project):
+    # JS treats an empty cwd as unset rather than rejecting it.
+    consumer_project.write_pyproject(
+        MINIMAL.replace(
+            'source = { type = "http", url = "http://127.0.0.1:4099", headers = { Authorization = "Bearer ${UPSTREAM_TOKEN}" } }',
+            'source = { type = "command", cmd = "echo hi", cwd = "" }',
+        )
+    )
+    assert load_consumer_config().sources["upstream"].source.cwd == ""
