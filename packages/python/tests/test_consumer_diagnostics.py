@@ -1,6 +1,7 @@
 import json
 
 from sdl_bridge.consumer.diagnostics import (
+    display_path,
     Diagnostic,
     SourceReport,
     build_report,
@@ -42,3 +43,63 @@ def test_json_format_keys():
 def test_github_format_escapes():
     report = build_report({}, [Diagnostic("SYNTAX_ERROR", "error", "a\nb", file="x,y.py", line=1, column=2)])
     assert format_report(report, "github") == "::error file=x%2Cy.py,line=1,col=2::a%0Ab\n"
+
+
+def test_display_path_inside_outside_and_equal(tmp_path):
+    cfg = tmp_path / "proj"
+    (cfg / "app").mkdir(parents=True)
+    assert display_path(cfg, cfg / "app" / "a.py") == "app/a.py"
+    assert display_path(cfg, cfg) == cfg.resolve().as_posix()
+    outside = tmp_path / "other" / "b.py"
+    assert display_path(cfg, outside) == outside.resolve().as_posix()
+    # sibling sharing a name prefix is outside, not "../proj2"
+    sibling = tmp_path / "proj2" / "c.py"
+    assert display_path(cfg, sibling) == sibling.resolve().as_posix()
+
+
+def test_github_format_warning_and_no_file():
+    report = build_report(
+        {},
+        [
+            Diagnostic("CONFIG_ERROR", "error", "100% bad"),
+            Diagnostic("DYNAMIC_DOCUMENT", "warning", "w", file="a.py"),
+        ],
+    )
+    assert format_report(report, "github") == (
+        "::error::100%25 bad\n"
+        "::warning file=a.py::w\n"
+    )
+    assert format_report(build_report({}), "github") == ""
+
+
+def test_text_global_group_custom_hint_and_warnings_only_summary():
+    report = build_report(
+        {},
+        [
+            Diagnostic("DYNAMIC_DOCUMENT", "warning", "dyn", hint="custom hint"),
+            Diagnostic("UNMAPPED_SCALAR", "warning", "scalar", source="up", file="a.py"),
+        ],
+    )
+    assert format_report(report, "text") == (
+        "[(global)]\n"
+        "  <unknown>  warning  DYNAMIC_DOCUMENT  dyn\n"
+        "    hint: custom hint\n"
+        "[up]\n"
+        "  a.py  warning  UNMAPPED_SCALAR  scalar\n"
+        "\n"
+        "sdl-bridge: 0 errors, 2 warnings (exit code 0)\n"
+    )
+
+
+def test_build_report_merges_extra_and_recomputes_ok():
+    extra = Diagnostic("CONFIG_ERROR", "error", "cfg")
+    err = Diagnostic("STALE_SOURCE", "error", "stale", source="a")
+    warn = Diagnostic("DYNAMIC_DOCUMENT", "warning", "w", source="b")
+    a = SourceReport("a", True, 1, [err])
+    b = SourceReport("b", False, 1, [warn])
+    report = build_report({"a": a, "b": b}, [extra])
+    assert report.diagnostics == [extra, err, warn]
+    assert (a.ok, b.ok) == (False, True)
+    assert report.exit_code == 5 and report.ok is False
+    only_warn = build_report({"b": b})
+    assert only_warn.ok is True and only_warn.exit_code == 0
