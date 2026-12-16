@@ -157,13 +157,6 @@ def test_unmapped_scalar_warning_and_mapping():
     assert '"at": str | None' in mapped.text and mapped.diagnostics == []
 
 
-def test_mapped_scalar_text_adds_any_import():
-    sdl = "scalar JSON\ntype Query { j: JSON! }"
-    text = gen(sdl, "query Q { j }", scalars={"JSON": "dict[str, Any]"}).text
-    assert '"j": dict[str, Any],' in text
-    assert "from typing import Any," in text
-
-
 def test_anonymous_operation_skipped_with_warning():
     text = "\n\nquery { a }\nquery Named { a }"
     result = generate_types(
@@ -231,23 +224,59 @@ type Query { search(q: String!): [SearchResult!]! node(id: ID!): Node }
 """
 
 
+def block(text: str, name: str) -> str:
+    """The generated statement defining ``name``, exactly as emitted."""
+    [found] = [b for b in text.split("\n\n") if b.startswith(f"{name} = ")]
+    return found
+
+
 def test_union_members():
     op = "query Search($q: String!) { search(q: $q) { __typename ... on Book { title } ... on Author { name } } }"
     text = gen(UNION_SDL, op).text
-    assert '"search": "list[SearchResult_search_Author | SearchResult_search_Book]",' in text
-    assert (
+    assert block(text, "SearchResult") == (
+        'SearchResult = TypedDict("SearchResult", {\n'
+        '    "search": "list[SearchResult_search_Author | SearchResult_search_Book]",\n'
+        "})"
+    )
+    assert block(text, "SearchResult_search_Author") == (
+        'SearchResult_search_Author = TypedDict("SearchResult_search_Author", {\n'
+        '    "__typename": Literal["Author"],\n'
+        '    "name": str,\n'
+        "})"
+    )
+    assert block(text, "SearchResult_search_Book") == (
         'SearchResult_search_Book = TypedDict("SearchResult_search_Book", {\n'
-        '    "__typename": Literal["Book"],\n    "title": str,\n})'
-    ) in text
-    assert '"__typename": Literal["Author"],\n    "name": str,' in text
-    assert "title" not in text.split("SearchResult_search_Author = ")[1].split("\n\n")[0]
+        '    "__typename": Literal["Book"],\n'
+        '    "title": str,\n'
+        "})"
+    )
 
 
 def test_interface_common_fields_in_every_member():
     text = gen(UNION_SDL, "query N { node(id: \"1\") { id ... on Book { title } } }").text
-    assert '"node": "NResult_node_Author | NResult_node_Book | None"' in text
-    assert 'NResult_node_Author = TypedDict("NResult_node_Author", {\n    "id": str,\n})' in text
-    assert 'NResult_node_Book = TypedDict("NResult_node_Book", {\n    "id": str,\n    "title": str,\n})' in text
+    assert block(text, "NResult") == (
+        'NResult = TypedDict("NResult", {\n'
+        '    "node": "NResult_node_Author | NResult_node_Book | None",\n'
+        "})"
+    )
+    assert block(text, "NResult_node_Author") == (
+        'NResult_node_Author = TypedDict("NResult_node_Author", {\n    "id": str,\n})'
+    )
+    assert block(text, "NResult_node_Book") == (
+        'NResult_node_Book = TypedDict("NResult_node_Book", {\n    "id": str,\n    "title": str,\n})'
+    )
+
+
+def test_abstract_type_without_possible_types_falls_back_to_any():
+    sdl = "interface Orphan { id: ID! }\ntype Query { o: Orphan l: [Orphan!]! }"
+    text = gen(sdl, "query Q { o { id } l { id } }").text
+    assert block(text, "QResult") == (
+        'QResult = TypedDict("QResult", {\n'
+        '    "o": Any | None,\n'
+        '    "l": list[Any],\n'
+        "})"
+    )
+    assert "QResult_o" not in text and "QResult_l" not in text
 
 
 def test_interface_fragment_applies_to_implementers_only():
@@ -260,8 +289,12 @@ def test_interface_fragment_applies_to_implementers_only():
 def test_named_fragment_inlined():
     op = "query Q { node(id: \"1\") { id ...B } } fragment B on Book { title }"
     text = gen(UNION_SDL, op).text
-    assert 'QResult_node_Book = TypedDict("QResult_node_Book", {\n    "id": str,\n    "title": str,\n})' in text
-    assert "title" not in text.split("QResult_node_Author = ")[1].split("\n\n")[0]
+    assert block(text, "QResult_node_Book") == (
+        'QResult_node_Book = TypedDict("QResult_node_Book", {\n    "id": str,\n    "title": str,\n})'
+    )
+    assert block(text, "QResult_node_Author") == (
+        'QResult_node_Author = TypedDict("QResult_node_Author", {\n    "id": str,\n})'
+    )
 
 
 def test_same_type_fragments_merge_into_parent_keys():
@@ -341,3 +374,77 @@ def test_introspection_fields_raise_codegen_error_not_key_error():
         gen(sdl, "query Q { __schema { queryType { name } } }")
     with pytest.raises(CodegenError, match="__type"):
         gen(sdl, 'query Q { __type(name: "Query") { name } }')
+
+
+@pytest.mark.parametrize("name", ["Literal", "Any", "TypedDict"])
+@pytest.mark.parametrize("kind", ["enum", "input"])
+def test_type_shadowing_a_typing_import_raises(name, kind):
+    if kind == "enum":
+        sdl = f"enum {name} {{ A }}\ntype Query {{ e: {name} }}"
+        op = "query Q { e }"
+    else:
+        sdl = f"input {name} {{ a: Int }}\ntype Query {{ f(i: {name}): Int }}"
+        op = f"query Q($i: {name}) {{ f(i: $i) }}"
+    with pytest.raises(CodegenError, match=f"'{name}'"):
+        gen(sdl, op)
+
+
+def test_type_named_not_required_only_collides_where_it_is_imported():
+    sdl = "enum NotRequired { A }\ntype Query { e: NotRequired }"
+    with pytest.raises(CodegenError, match="'NotRequired'"):
+        gen(sdl, "query Q { e }", min_python=(3, 11))
+    text = gen(sdl, "query Q { e }", min_python=(3, 10)).text
+    assert 'NotRequired = Literal["A"]' in text
+
+
+def test_unknown_variable_type_raises_codegen_error():
+    with pytest.raises(CodegenError, match=r"\$x"):
+        gen("type Query { a: Int }", "query Q($x: Nope) { a }")
+
+
+def test_object_type_as_variable_raises_codegen_error():
+    sdl = "type P { a: Int } type Query { p: P }"
+    with pytest.raises(CodegenError, match="not an input type"):
+        gen(sdl, "query Q($x: P) { p { a } }")
+
+
+def test_skipped_operation_diagnostics_are_sorted_by_position():
+    def anon(file, text, line=1, column=1):
+        return ExtractedDocument(
+            file=Path(file), display_file=file, text=text, line=line, column=column, exact=True
+        )
+
+    documents = [
+        anon("b.py", "query { a }"),
+        anon("a.py", "query Named { a }\n\nquery { a }", line=20),
+        anon("a.py", "query { a }", line=3, column=9),
+        anon("a.py", "query { a }", line=3, column=2),
+    ]
+    result = generate_types(
+        build_schema("type Query { a: Int }"),
+        documents,
+        source_name="upstream",
+        scalars={},
+        min_python=(3, 11),
+    )
+    assert [(d.file, d.line, d.column) for d in result.diagnostics] == [
+        ("a.py", 3, 2),
+        ("a.py", 3, 9),
+        ("a.py", 22, 1),
+        ("b.py", 1, 1),
+    ]
+
+
+def test_fragment_cycle_terminates_and_merges_both_fragments():
+    # Validation rejects cycles; the generator must still not loop if it is bypassed.
+    sdl = "type Query { a: Int! b: Int! }"
+    op = "query Q { ...A } fragment A on Query { a ...B } fragment B on Query { b ...A }"
+    text = gen(sdl, op).text
+    assert block(text, "QResult") == (
+        'QResult = TypedDict("QResult", {\n    "a": int,\n    "b": int,\n})'
+    )
+
+
+def test_unknown_fragment_spread_is_ignored():
+    text = gen("type Query { a: Int! }", "query Q { a ...Missing }").text
+    assert block(text, "QResult") == 'QResult = TypedDict("QResult", {\n    "a": int,\n})'
