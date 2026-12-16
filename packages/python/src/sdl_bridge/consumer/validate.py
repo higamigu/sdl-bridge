@@ -97,15 +97,17 @@ def load_snapshot_schema(
         ]
     try:
         return build_schema(text), []
-    except GraphQLError as exc:
+    except Exception as exc:  # noqa: BLE001 - any build failure is an invalid snapshot (as JS)
         line = column = None
-        if exc.positions:
-            line, column = offset_position(text, exc.positions[0])
+        positions = exc.positions if isinstance(exc, GraphQLError) else None
+        if positions:
+            line, column = offset_position(text, positions[0])
+        message = exc.message if isinstance(exc, GraphQLError) else str(exc) or type(exc).__name__
         return None, [
             Diagnostic(
                 "SDL_INVALID",
                 "error",
-                f"Schema snapshot {shown} is not a valid GraphQL schema: {exc.message}",
+                f"Schema snapshot {shown} is not a valid GraphQL schema: {message}",
                 source=source_name,
                 file=shown,
                 line=line,
