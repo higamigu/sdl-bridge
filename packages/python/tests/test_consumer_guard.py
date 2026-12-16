@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import pytest
+
+from sdl_bridge.consumer.config import load_consumer_config
+from sdl_bridge.consumer.guard import run_check
+from sdl_bridge.consumer.sync import sync_sources
+
+SDL = b"type Query {\n  ping: String\n  other: Int\n}\n"
+
+
+class Synced:
+    def __init__(self, project, upstream, config):
+        self.project = project
+        self.upstream = upstream
+        self.config = config
+        self.snapshot = project.root / "schema/up.graphql"
+        self.types = project.root / "src/gen/up_types.py"
+        self.client = project.root / "app/client.py"
+
+
+@pytest.fixture
+def synced_project(consumer_project, fake_upstream):
+    fake_upstream.sdl = SDL
+    consumer_project.write_pyproject(
+        f"""
+        [tool.sdl_bridge.sources.up]
+        source = {{ type = "http", url = "{fake_upstream.url}" }}
+        documents = ["app/**/*.py"]
+        [tool.sdl_bridge.sources.up.outputs]
+        sdl = {{ path = "schema/up.graphql" }}
+        codegen = {{ path = "src/gen/up_types.py" }}
+        """
+    )
+    consumer_project.write("app/client.py", 'gql("query Ping { ping }")\n')
+    config = load_consumer_config()
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "updated"
+    return Synced(consumer_project, fake_upstream, config)
+
+
+def codes(report):
+    return [(d.code, d.severity) for d in report.diagnostics]
+
+
+def test_clean_check_passes_offline(synced_project):
+    report = run_check(synced_project.config, stale_policy="off")
+    assert report.exit_code == 0 and report.diagnostics == []
+
+
+def test_crlf_checkout_is_not_tampered(synced_project):
+    for path in (synced_project.snapshot, synced_project.types):
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    report = run_check(synced_project.config, stale_policy="off")
+    assert report.exit_code == 0 and report.diagnostics == []
+
+
+def test_edited_generated_file_is_tampered(synced_project):
+    synced_project.types.write_text("# edited\n", encoding="utf-8")
+    report = run_check(synced_project.config, stale_policy="off")
+    assert report.exit_code == 3
+    [diag] = report.diagnostics
+    assert diag.code == "TAMPERED_ARTIFACT"
+    assert diag.source == "up" and diag.file == "src/gen/up_types.py"
+
+
+def test_tamper_check_can_be_disabled(synced_project):
+    synced_project.types.write_text("# edited\n", encoding="utf-8")
+    report = run_check(synced_project.config, stale_policy="off", tamper_check=False)
+    assert report.exit_code == 0
+
+
+def test_deleted_artifact_is_missing(synced_project):
+    synced_project.types.unlink()
+    report = run_check(synced_project.config, stale_policy="off")
+    assert report.exit_code == 3
+    assert [d.code for d in report.diagnostics] == ["MISSING_ARTIFACT"]
+
+
+def test_if_reachable_passes_when_server_down(synced_project):
+    synced_project.upstream.stop()
+    report = run_check(synced_project.config, stale_policy="if-reachable")
+    assert report.exit_code == 0 and report.diagnostics == []
+
+
+def test_if_reachable_drift_exits_2(synced_project):
+    synced_project.upstream.sdl = SDL + b"\n# drift\n"
+    report = run_check(synced_project.config, stale_policy="if-reachable")
+    assert report.exit_code == 2
+    assert codes(report) == [("STALE_SOURCE", "error")]
+    assert report.diagnostics[0].hint == "Run: sdl-bridge consumer sync --source up"
+
+
+def test_warn_drift_is_warning(synced_project):
+    synced_project.upstream.sdl = SDL + b"\n# drift\n"
+    report = run_check(synced_project.config, stale_policy="warn")
+    assert report.exit_code == 0
+    assert codes(report) == [("STALE_SOURCE", "warning")]
+
+
+def test_stale_policy_off_makes_no_network_call(synced_project):
+    before = len(synced_project.upstream.requests)
+    run_check(synced_project.config, stale_policy="off")
+    assert len(synced_project.upstream.requests) == before
+
+
+def test_strict_unreachable_exits_4(synced_project):
+    synced_project.upstream.stop()
+    report = run_check(synced_project.config, stale_policy="strict")
+    assert report.exit_code == 4
+    assert codes(report) == [("SOURCE_UNREACHABLE", "error")]
+
+
+def test_warn_unreachable_is_warning(synced_project):
+    synced_project.upstream.stop()
+    report = run_check(synced_project.config, stale_policy="warn")
+    assert report.exit_code == 0
+    assert codes(report) == [("SOURCE_UNREACHABLE", "warning")]
+
+
+def test_strict_health_error_exits_4(synced_project):
+    synced_project.upstream.health_status = "error"
+    report = run_check(synced_project.config, stale_policy="strict")
+    assert report.exit_code == 4
+    assert ("SOURCE_HEALTH_ERROR", "error") in codes(report)
+
+
+def test_artifacts_flag_detects_stale_codegen(synced_project):
+    assert run_check(synced_project.config, stale_policy="off", artifacts=True).exit_code == 0
+    synced_project.client.write_text('gql("query Ping { ping other }")\n', encoding="utf-8")
+    report = run_check(synced_project.config, stale_policy="off", artifacts=True)
+    assert report.exit_code == 3
+    assert {d.code for d in report.diagnostics} == {"STALE_ARTIFACT"}
+    assert "src/gen/up_types.py" in {d.file for d in report.diagnostics}
+    assert run_check(synced_project.config, stale_policy="off").exit_code == 0
+
+
+def test_artifacts_without_lock_entry_is_stale_artifact(synced_project):
+    synced_project.config.lockfile.unlink()
+    report = run_check(synced_project.config, stale_policy="off", artifacts=True)
+    assert report.exit_code == 3
+    assert codes(report) == [("STALE_ARTIFACT", "error")]
+
+
+def test_invalid_operation_exit_1_beats_stale(synced_project):
+    synced_project.client.write_text('gql("query Bad { nope }")\n', encoding="utf-8")
+    synced_project.upstream.sdl = SDL + b"\n# drift\n"
+    report = run_check(synced_project.config, stale_policy="if-reachable")
+    assert report.exit_code == 1
+    assert {d.code for d in report.diagnostics} == {"INVALID_OPERATION", "STALE_SOURCE"}
+
+
+def test_invalid_lockfile_is_one_global_diagnostic(synced_project):
+    synced_project.config.lockfile.write_text("{not json", encoding="utf-8")
+    report = run_check(synced_project.config, stale_policy="strict")
+    assert report.exit_code == 5
+    [diag] = report.diagnostics
+    assert diag.code == "LOCKFILE_INVALID" and diag.source is None
+
+
+def test_no_lock_entry_stale_check(synced_project):
+    synced_project.config.lockfile.unlink()
+    report = run_check(synced_project.config, stale_policy="strict")
+    assert report.exit_code == 2
+    assert codes(report) == [("STALE_SOURCE", "error")]
+
+
+def test_unset_header_variable_is_config_error(consumer_project, fake_upstream):
+    fake_upstream.sdl = SDL
+    consumer_project.write_pyproject(
+        f"""
+        [tool.sdl_bridge.sources.up]
+        source = {{ type = "http", url = "{fake_upstream.url}", headers = {{ Authorization = "Bearer ${{TOKEN}}" }} }}
+        documents = ["app/**/*.py"]
+        [tool.sdl_bridge.sources.up.outputs]
+        sdl = {{ path = "schema/up.graphql" }}
+        """
+    )
+    consumer_project.write("app/client.py", 'gql("query Ping { ping }")\n')
+    consumer_project.write("schema/up.graphql", SDL.decode())
+    config = load_consumer_config()
+    report = run_check(config, stale_policy="strict", environ={})
+    assert report.exit_code == 5
+    assert ("CONFIG_ERROR", "error") in codes(report)
+    assert "TOKEN" in [d for d in report.diagnostics if d.code == "CONFIG_ERROR"][0].message
