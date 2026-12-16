@@ -23,6 +23,13 @@ _FORMATS = click.Choice(["text", "json", "github"])
 _POLICIES = click.Choice(["off", "warn", "if-reachable", "strict"])
 
 
+def _emit(text: str, *, nl: bool = False) -> None:
+    """Write report text to stdout as UTF-8 regardless of the stream encoding (as JS)."""
+    click.echo(text.encode("utf-8"), nl=False)
+    if nl:
+        click.echo()
+
+
 def _die(message: str) -> NoReturn:
     click.echo(message, err=True)
     raise SystemExit(5)
@@ -33,7 +40,7 @@ def _fail(message: str, code: str, kwargs: dict[str, Any]) -> NoReturn:
     fmt = kwargs.get("fmt")
     if fmt is not None:
         report = build_report({}, [Diagnostic(code, "error", message)])
-        click.echo(format_report(report, fmt), nl=False)
+        _emit(format_report(report, fmt))
         raise SystemExit(report.exit_code)
     _die(f"sdl-bridge: RUNTIME_ERROR: {message}" if code == "RUNTIME_ERROR" else message)
 
@@ -68,8 +75,7 @@ def _source_option(func: F) -> F:
 
 def _usage_to_config_error(exc: click.UsageError) -> click.UsageError:
     # Exit 2 means "stale source" in the consumer's exit-code contract.
-    if not isinstance(exc, getattr(click.exceptions, "NoArgsIsHelpError", ())):
-        exc.exit_code = 5
+    exc.exit_code = 5
     return exc
 
 
@@ -117,10 +123,10 @@ def sync(sources: tuple[str, ...], ci: bool, force: bool) -> None:
         line = f"{outcome.source}: {outcome.status}"
         if outcome.message:
             line += f": {outcome.message}"
-        click.echo(line)
+        _emit(line, nl=True)
         for warning in outcome.warnings:
             where = f" ({warning.file})" if warning.file else ""
-            click.echo(f"{outcome.source}: warning: {warning.message}{where}")
+            _emit(f"{outcome.source}: warning: {warning.message}{where}", nl=True)
         failed = failed or outcome.status == "failed"
     raise SystemExit(1 if failed else 0)
 
@@ -134,7 +140,7 @@ def validate(sources: tuple[str, ...], fmt: str) -> None:
 
     config = load_consumer_config()
     report = validate_all(config, list(sources) or None)
-    click.echo(format_report(report, fmt), nl=False)
+    _emit(format_report(report, fmt))
     raise SystemExit(report.exit_code)
 
 
@@ -171,5 +177,5 @@ def check(
         artifacts=artifacts,
         environ=os.environ,
     )
-    click.echo(format_report(report, fmt), nl=False)
+    _emit(format_report(report, fmt))
     raise SystemExit(report.exit_code)

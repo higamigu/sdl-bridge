@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 
-from click.testing import CliRunner
+from conftest import make_runner
 
 from sdl_bridge.cli import cli
 from sdl_bridge.config import load_project_config
@@ -15,7 +15,7 @@ schema = build_schema("type Query { hello: String }")
 
 
 def test_adapters_lists_builtins_and_json() -> None:
-    runner = CliRunner()
+    runner = make_runner()
 
     text_result = runner.invoke(cli, ["adapters"])
     assert text_result.exit_code == 0
@@ -32,7 +32,7 @@ def test_adapters_lists_builtins_and_json() -> None:
 
 
 def test_serve_rejects_non_loopback_bind_without_allow_remote() -> None:
-    runner = CliRunner()
+    runner = make_runner()
 
     result = runner.invoke(cli, ["serve", "--host", "0.0.0.0"])
     assert result.exit_code == 1
@@ -44,7 +44,7 @@ def test_serve_rejects_non_loopback_bind_without_allow_remote() -> None:
 
 
 def test_serve_requires_target_on_loopback() -> None:
-    runner = CliRunner()
+    runner = make_runner()
 
     result = runner.invoke(cli, ["serve"])
 
@@ -53,7 +53,7 @@ def test_serve_requires_target_on_loopback() -> None:
 
 
 def test_export_stdout_file_hash_and_snapshot_check(project) -> None:
-    runner = CliRunner()
+    runner = make_runner()
     target = project.write_module(BASIC_SCHEMA)
 
     exported = runner.invoke(cli, ["export", target])
@@ -82,7 +82,7 @@ def test_export_stdout_file_hash_and_snapshot_check(project) -> None:
 
 
 def test_check_detects_breaking_changes(project) -> None:
-    runner = CliRunner()
+    runner = make_runner()
     target = project.write_module(
         """
         from graphql import build_schema
@@ -102,7 +102,7 @@ def test_check_detects_breaking_changes(project) -> None:
 
 
 def test_check_passes_without_breaking_changes(project) -> None:
-    runner = CliRunner()
+    runner = make_runner()
     target = project.write_module(BASIC_SCHEMA)
     baseline = project.root / "baseline.graphql"
     baseline.write_text("type Query { hello: String }\n", encoding="utf-8")
@@ -115,7 +115,7 @@ def test_check_passes_without_breaking_changes(project) -> None:
 
 
 def test_extraction_errors_exit_1(project) -> None:
-    runner = CliRunner()
+    runner = make_runner()
     target = project.write_module(
         """
         raise RuntimeError("schema import exploded")
@@ -133,7 +133,7 @@ def test_extraction_errors_exit_1(project) -> None:
 
 
 def test_no_target_exits_1(project) -> None:
-    runner = CliRunner()
+    runner = make_runner()
 
     result = runner.invoke(cli, ["export"])
 
@@ -142,7 +142,7 @@ def test_no_target_exits_1(project) -> None:
 
 
 def test_pyproject_config_provides_target_and_snapshot(project) -> None:
-    runner = CliRunner()
+    runner = make_runner()
     target = project.write_module(BASIC_SCHEMA)
     snapshot = project.root / "schema.graphql"
     snapshot.write_text("type Query {\n  hello: String\n}\n", encoding="utf-8")
@@ -170,7 +170,7 @@ def test_pyproject_config_provides_target_and_snapshot(project) -> None:
 
 
 def test_cli_target_and_flags_override_config(project) -> None:
-    runner = CliRunner()
+    runner = make_runner()
     target = project.write_module(BASIC_SCHEMA)
     project.write_pyproject(
         """
@@ -187,7 +187,7 @@ def test_cli_target_and_flags_override_config(project) -> None:
 
 
 def test_env_file_flag(project) -> None:
-    runner = CliRunner()
+    runner = make_runner()
     variable = "SDL_BRIDGE_CLI_ENV_FIELD"
     target = project.write_module(
         """
@@ -209,7 +209,7 @@ def test_env_file_flag(project) -> None:
 def test_export_write_failure_exits_1(project, monkeypatch) -> None:
     from sdl_bridge import cli as cli_module
 
-    runner = CliRunner()
+    runner = make_runner()
     target = project.write_module(BASIC_SCHEMA)
 
     def boom(*_args, **_kwargs):

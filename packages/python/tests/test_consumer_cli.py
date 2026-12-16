@@ -4,7 +4,7 @@ import json
 
 import click
 import pytest
-from click.testing import CliRunner
+from conftest import make_runner
 
 from sdl_bridge.cli import cli
 
@@ -32,7 +32,7 @@ def _snapshot(project) -> None:
 
 
 def invoke(*args: str):
-    return CliRunner().invoke(cli, ["consumer", *args])
+    return make_runner().invoke(cli, ["consumer", *args])
 
 
 def test_help_lists_subcommands():
@@ -43,7 +43,7 @@ def test_help_lists_subcommands():
 
 
 def test_producer_commands_unchanged():
-    result = CliRunner().invoke(cli, ["check", "--help"])
+    result = make_runner().invoke(cli, ["check", "--help"])
     assert result.exit_code == 0 and "--snapshot" in result.output
 
 
@@ -193,7 +193,7 @@ def test_usage_errors_exit_5_not_2(consumer_project):
 
 
 def test_producer_usage_errors_unchanged():
-    assert CliRunner().invoke(cli, ["check", "--no-such-flag"]).exit_code == 2
+    assert make_runner().invoke(cli, ["check", "--no-such-flag"]).exit_code == 2
 
 
 def test_text_format_failure_report_goes_to_stdout_not_stderr(tmp_path, monkeypatch):
@@ -224,8 +224,8 @@ def test_click_exceptions_are_not_turned_into_runtime_errors(
     monkeypatch.setattr(consumer_cli, "load_consumer_config", boom)
     result = invoke(command)
     assert result.exit_code == 1
-    assert "boom from click" in result.output
-    assert "RUNTIME_ERROR" not in result.output
+    assert "boom from click" in result.stderr
+    assert "RUNTIME_ERROR" not in result.stderr + result.stdout
 
 
 @pytest.mark.parametrize("command", ["validate", "check"])
@@ -277,7 +277,37 @@ def test_check_offline_with_stale_policy_off_is_accepted(consumer_project):
 
 def test_bare_consumer_prints_help_and_exits_1_like_js():
     # commander: no subcommand -> help on stderr, exit code 1 (on every click version)
-    result = CliRunner().invoke(cli, ["consumer"])
+    result = make_runner().invoke(cli, ["consumer"])
     assert result.exit_code == 1
-    assert "Usage:" in result.output and "sync" in result.output
+    assert "Usage:" in result.stderr and "sync" in result.stderr
     assert result.stdout == ""
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "github"])
+@pytest.mark.parametrize("command", ["validate", "check"])
+def test_reports_are_utf8_on_a_non_utf8_stdout(consumer_project, command, fmt):
+    _setup(consumer_project)
+    _snapshot(consumer_project)
+    consumer_project.write("app/日本/client.py", 'gql("query Bad { nope }")\n')
+    extra = ["--no-tamper-check"] if command == "check" else []
+    result = make_runner(charset="cp1252").invoke(
+        cli, ["consumer", command, "--format", fmt, *extra]
+    )
+    assert result.exit_code == 1
+    assert "日本" in result.stdout_bytes.decode("utf-8")
+    assert "RUNTIME_ERROR" not in result.stdout_bytes.decode("utf-8")
+
+
+def test_failure_report_is_utf8_on_a_non_utf8_stdout(consumer_project, monkeypatch):
+    from sdl_bridge.consumer import cli as consumer_cli
+    from sdl_bridge.errors import ConfigError
+
+    def boom():
+        raise ConfigError("bad 日本 config")
+
+    monkeypatch.setattr(consumer_cli, "load_consumer_config", boom)
+    result = make_runner(charset="cp1252").invoke(
+        cli, ["consumer", "validate", "--format", "json"]
+    )
+    assert result.exit_code == 5
+    assert "bad 日本 config" in result.stdout_bytes.decode("utf-8")
