@@ -87,6 +87,17 @@ def _artifact_diagnostics(
             on_disk: bytes | None = path.read_bytes()
         except FileNotFoundError:
             on_disk = None
+        except OSError as exc:
+            out.append(
+                Diagnostic(
+                    "RUNTIME_ERROR",
+                    "error",
+                    f"Failed to read generated artifact {shown}: {exc.strerror or exc}",
+                    source=name,
+                    file=shown,
+                )
+            )
+            continue
         if on_disk is None:
             reasons.append("the file is missing")
         else:
