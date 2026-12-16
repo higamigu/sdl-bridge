@@ -234,9 +234,31 @@ def test_assert_operations_valid_lists_diagnostics(consumer_project) -> None:
 def test_assert_operations_valid_selects_source(consumer_project) -> None:
     from sdl_bridge.testing import assert_operations_valid
 
-    _consumer_setup(consumer_project, "query Bad { nope }")
-    with pytest.raises(AssertionError, match="up"):
-        assert_operations_valid("up", config_dir=consumer_project.root)
+    consumer_project.write_pyproject(
+        """
+        [tool.sdl_bridge.sources.good]
+        source = { type = "file", path = "schema/good.graphql" }
+        documents = ["app/good.py"]
+        [tool.sdl_bridge.sources.good.outputs]
+        sdl = { path = "schema/good.graphql" }
+        [tool.sdl_bridge.sources.broken]
+        source = { type = "file", path = "schema/broken.graphql" }
+        documents = ["app/broken.py"]
+        [tool.sdl_bridge.sources.broken.outputs]
+        sdl = { path = "schema/broken.graphql" }
+        """
+    )
+    consumer_project.write("schema/good.graphql", CONSUMER_SDL)
+    consumer_project.write("schema/broken.graphql", CONSUMER_SDL)
+    consumer_project.write("app/good.py", 'gql("query Ping { ping }")\n')
+    consumer_project.write("app/broken.py", 'gql("query Bad { nope }")\n')
+
+    assert_operations_valid("good", config_dir=consumer_project.root)
+    with pytest.raises(AssertionError, match=r"\[broken\]") as excinfo:
+        assert_operations_valid("broken", config_dir=consumer_project.root)
+    assert "[good]" not in str(excinfo.value)
+    with pytest.raises(AssertionError, match=r"\[broken\]"):
+        assert_operations_valid()
 
 
 def test_assert_operations_valid_config_dir(consumer_project, tmp_path_factory, monkeypatch) -> None:

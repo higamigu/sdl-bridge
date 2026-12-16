@@ -133,6 +133,8 @@ codegen = { path = "app/clients/upstream/types.py", scalars = { DateTime = "str"
 call_names = ["gql", "graphql"]
 ```
 
+**Path resolution.** Every relative path in `[tool.sdl_bridge]` (`documents` globs, `outputs`, `file` sources, `command` `cwd`, `lockfile`) resolves against the directory that contains the `pyproject.toml` (the config dir), not the current working directory. `sdl-bridge` finds that file by walking up from the current directory, so commands behave the same from any subdirectory.
+
 Source types: `http` (an sdl-bridge server base URL or a direct SDL URL; `headers` support `${VAR}`, resolved only when the source is contacted), `file` (`path`), and `command` (`cmd`, `cwd`). Commands from config (`command` sources, the `custom` output hook) run without a shell (`shlex.split`); for pipes or redirects write an explicit `sh -c '...'`.
 
 Operations are found statically (`ast`, nothing is imported) in `.graphql`/`.gql` files and in the first string-literal argument of calls named in `call_names`. Define the marker in your project:

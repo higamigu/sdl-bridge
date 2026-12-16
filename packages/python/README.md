@@ -92,6 +92,8 @@ repos:
         types_or: [python, graphql]
 ```
 
+Relative paths in `[tool.sdl_bridge]` (documents, outputs, file sources, command `cwd`, lockfile) resolve against the directory containing `pyproject.toml` (the config dir), not the current working directory.
+
 See the "Python Consumer" section of the [repository README](https://github.com/higamigu/sdl-bridge#python-consumer-backend-to-backend).
 
 ## Documentation & Source
