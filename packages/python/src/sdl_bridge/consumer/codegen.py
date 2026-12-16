@@ -35,9 +35,7 @@ from graphql.pyutils import Undefined
 
 from ..errors import CodegenError
 from .diagnostics import Diagnostic
-from .documents import ExtractedDocument
-
-_NEWLINE = re.compile(r"\r\n|\r|\n")
+from .documents import ExtractedDocument, offset_position
 
 _BUILTIN_SCALARS = {
     "ID": "str",
@@ -90,6 +88,7 @@ class _Generator:
         self.scalars = scalars
         self.use_not_required = min_python >= (3, 11)
         self.diagnostics: list[Diagnostic] = []
+        self.skipped: list[Diagnostic] = []
         self.names: dict[str, str] = {}
         self.unmapped: set[str] = set()
         self.enums: dict[str, GraphQLEnumType] = {}
@@ -97,7 +96,6 @@ class _Generator:
         self.imports: set[str] = {"TypedDict", "Any"}
         self._uses_literal = False
         self._uses_not_required = False
-        self.fragments: dict[str, FragmentDefinitionNode] = {}
 
     # -- driver ---------------------------------------------------------
 
@@ -116,13 +114,15 @@ class _Generator:
                     continue
                 operations.append((definition.name.value, definition, fragments))
         operations.sort(key=lambda item: item[0])
+        self.skipped.sort(key=lambda d: (d.file or "", d.line or 0, d.column or 0))
+        self.diagnostics.extend(self.skipped)
 
         self._claim("GraphQLError", "the built-in GraphQL error type")
         error_blocks = self._typed_dict("GraphQLError", _GRAPHQL_ERROR_FIELDS)
 
         op_blocks: list[_Block] = []
-        for name, node, self.fragments in operations:
-            op_blocks.extend(self._operation(name, node))
+        for name, node, fragments in operations:
+            op_blocks.extend(self._operation(name, node, fragments))
 
         # Input types may reference further inputs and enums: resolve to a fixpoint.
         input_blocks: list[_Block] = []
@@ -179,22 +179,30 @@ class _Generator:
     # -- helpers --------------------------------------------------------
 
     def _claim(self, name: str, what: str) -> None:
+        if name in self._typing_names():
+            raise CodegenError(
+                f"Schema type {name!r} ({what}) would shadow the {name!r} name that the "
+                "generated module imports from typing; it cannot be generated as-is"
+            )
         if name in self.names:
             raise CodegenError(
                 f"Generated name {name!r} ({what}) collides with {self.names[name]}"
             )
         self.names[name] = what
 
+    def _typing_names(self) -> frozenset[str]:
+        """Names the generated module may import from ``typing``."""
+        names = {"TypedDict", "Any", "Literal"}
+        if self.use_not_required:
+            names.add("NotRequired")
+        return frozenset(names)
+
     def _skip_anonymous(self, doc: ExtractedDocument, node: OperationDefinitionNode) -> None:
         line, column = (doc.line, doc.column)
         if node.loc is not None:
-            # Computed by hand: graphql-core 3.3.0's get_location miscounts.
-            before = doc.text[: node.loc.start]
-            breaks = list(_NEWLINE.finditer(before))
-            line_no = len(breaks) + 1
-            column_no = node.loc.start - (breaks[-1].end() if breaks else 0) + 1
-            line, column = doc.map_location(line_no, column_no)
-        self.diagnostics.append(
+            # Not graphql-core's get_location, which miscounts in 3.3.0.
+            line, column = doc.map_location(*offset_position(doc.text, node.loc.start))
+        self.skipped.append(
             Diagnostic(
                 code="CODEGEN_SKIPPED_OPERATION",
                 severity="warning",
@@ -245,8 +253,6 @@ class _Generator:
         if mapped is None:
             self.unmapped.add(name)
             return "Any"
-        if re.search(r"\bAny\b", mapped):
-            self.imports.add("Any")
         return mapped
 
     def _input_type(self, type_: Any) -> tuple[str, bool]:
@@ -265,7 +271,8 @@ class _Generator:
         if isinstance(type_, GraphQLInputObjectType):
             self.inputs.setdefault(type_.name, type_)
             return type_.name, True
-        assert isinstance(type_, GraphQLScalarType)
+        if not isinstance(type_, GraphQLScalarType):
+            raise CodegenError(f"{type_} is not an input type and cannot be used here")
         return self._scalar_text(type_.name), False
 
     def _output_type(self, type_: Any, resolve_object: Any) -> tuple[str, bool]:
@@ -285,7 +292,8 @@ class _Generator:
             return resolve_object(type_), True
         if isinstance(type_, GraphQLScalarType):
             return self._scalar_text(type_.name), False
-        assert is_abstract_type(type_)
+        if not is_abstract_type(type_):
+            raise CodegenError(f"Cannot generate a result type for {type_}")
         members = sorted(self.schema.get_possible_types(type_), key=lambda t: t.name)
         if not members:
             return "Any", False
@@ -309,13 +317,22 @@ class _Generator:
             fields.append((key, text, generated, optional))
         return self._typed_dict(input_type.name, fields)
 
-    def _operation(self, name: str, node: OperationDefinitionNode) -> list[_Block]:
+    def _operation(
+        self,
+        name: str,
+        node: OperationDefinitionNode,
+        fragments: Mapping[str, FragmentDefinitionNode],
+    ) -> list[_Block]:
         blocks: list[_Block] = []
         if node.variable_definitions:
             fields: list[_Field] = []
             for var in node.variable_definitions:
                 var_type = type_from_ast(self.schema, var.type)
-                assert var_type is not None
+                if var_type is None:
+                    raise CodegenError(
+                        f"Unknown type in variable ${var.variable.name.value} "
+                        f"of operation {name}"
+                    )
                 text, generated = self._input_type(var_type)
                 nullable = not isinstance(var_type, GraphQLNonNull)
                 fields.append(
@@ -334,7 +351,7 @@ class _Generator:
 
         result_name = f"{name}Result"
         self._claim(result_name, f"operation {name} result")
-        blocks.extend(self._object(result_name, root, [node.selection_set]))
+        blocks.extend(self._object(result_name, root, [node.selection_set], fragments))
         self._claim(f"{name}Response", f"operation {name} response")
         blocks.extend(
             self._typed_dict(
@@ -350,7 +367,10 @@ class _Generator:
     # -- selection walk -------------------------------------------------
 
     def _collect(
-        self, selection_sets: list[SelectionSetNode], parent: GraphQLObjectType
+        self,
+        selection_sets: list[SelectionSetNode],
+        parent: GraphQLObjectType,
+        fragments: Mapping[str, FragmentDefinitionNode],
     ) -> dict[str, tuple[list[FieldNode], bool]]:
         """Group fields selected for ``parent`` by response key.
 
@@ -380,10 +400,9 @@ class _Generator:
                 elif isinstance(selection, InlineFragmentNode):
                     if applies(selection.type_condition):
                         walk(selection.selection_set, here, active)
-                else:
-                    assert isinstance(selection, FragmentSpreadNode)
+                elif isinstance(selection, FragmentSpreadNode):
                     name = selection.name.value
-                    fragment = self.fragments.get(name)
+                    fragment = fragments.get(name)
                     if fragment is None or name in active:  # unreachable after validation
                         continue
                     if applies(fragment.type_condition):
@@ -398,10 +417,11 @@ class _Generator:
         name: str,
         parent: GraphQLObjectType,
         selection_sets: list[SelectionSetNode],
+        fragments: Mapping[str, FragmentDefinitionNode],
     ) -> list[_Block]:
         blocks: list[_Block] = [("", False)]  # reserved: parent before children
         fields: list[_Field] = []
-        for key, (nodes, optional) in self._collect(selection_sets, parent).items():
+        for key, (nodes, optional) in self._collect(selection_sets, parent, fragments).items():
             field_name = nodes[0].name.value
             if field_name == "__typename":
                 self._uses_literal = True
@@ -428,7 +448,7 @@ class _Generator:
                     child_name = f"{base}_{counter}"
                     counter += 1
                 self._claim(child_name, f"nested result of {name}")
-                blocks.extend(self._object(child_name, obj, children))
+                blocks.extend(self._object(child_name, obj, children, fragments))
                 return child_name
 
             text, generated = self._output_type(field.type, resolve)
