@@ -35,6 +35,37 @@ def setup(project, upstream, **kwargs):
     return load_consumer_config()
 
 
+def test_custom_hook_uses_shell_and_receives_context_environment(
+    consumer_project, fake_upstream, monkeypatch
+):
+    import json
+
+    config = setup(
+        consumer_project,
+        fake_upstream,
+        outputs=(
+            'sdl = { path = "schema/up schema.graphql" }\n'
+            "custom = { command = "
+            + json.dumps(
+                'printf "%s\\n" "$SDL_BRIDGE_SOURCE" "$SDL_BRIDGE_SDL_PATH" '
+                '"$SDL_BRIDGE_HASH" "$SDL_BRIDGE_TEST_INHERITED" > hook.txt'
+            )
+            + ', outputs = ["hook.txt"] }\n'
+        ),
+    )
+    monkeypatch.setenv("SDL_BRIDGE_TEST_INHERITED", "preserved")
+
+    [outcome] = sync_sources(config, environ={})
+
+    assert outcome.status == "updated", outcome.message
+    assert (consumer_project.root / "hook.txt").read_text().splitlines() == [
+        "up",
+        str(consumer_project.root / "schema/up schema.graphql"),
+        hash_bytes(SDL),
+        "preserved",
+    ]
+
+
 def test_sync_writes_snapshot_types_and_lockfile(consumer_project, fake_upstream):
     config = setup(consumer_project, fake_upstream)
     [outcome] = sync_sources(config, environ={})

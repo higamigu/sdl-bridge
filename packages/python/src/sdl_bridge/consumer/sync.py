@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ from graphql import GraphQLError, build_schema
 from sdl_bridge.canonical import write_atomic
 
 from ..errors import CodegenError, ConfigError, ConnectorError, SdlBridgeError
+from .commands import run_shell_command
 from .codegen import generate_types
 from .config import ConsumerConfig, SourceConfig
 from .diagnostics import Diagnostic, display_path
@@ -221,18 +221,27 @@ def _is_current(
     return True
 
 
-def _run_custom(config: ConsumerConfig, source: SourceConfig) -> None:
+def _run_custom(
+    config: ConsumerConfig, source: SourceConfig, snapshot: Path, sdl_hash: str
+) -> None:
     custom = source.custom
     if custom is None:
         raise ConfigError(f"Source {source.name!r} has no custom command configured.")
     cwd = config.config_dir / custom.cwd if custom.cwd else config.config_dir
     try:
-        result = subprocess.run(
-            shlex.split(custom.command),
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "SDL_BRIDGE_SOURCE": source.name,
+                "SDL_BRIDGE_SDL_PATH": str(snapshot.resolve()),
+                "SDL_BRIDGE_HASH": sdl_hash,
+            }
+        )
+        result = run_shell_command(
+            custom.command,
             cwd=cwd,
-            capture_output=True,
-            timeout=CUSTOM_TIMEOUT_S,
-            check=False,
+            env=environment,
+            timeout_s=CUSTOM_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired as exc:
         raise CodegenError(
@@ -277,7 +286,7 @@ def _sync_source(
         tracked.append(path)
 
     if source.custom is not None:
-        _run_custom(config, source)
+        _run_custom(config, source, snapshot, payload.hash)
         for output in source.custom.outputs:
             path = config.config_dir / output
             if not path.is_file():

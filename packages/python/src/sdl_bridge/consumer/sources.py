@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import shlex
 import subprocess
 import urllib.error
 import urllib.request
@@ -14,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..errors import ConnectorError
+from .commands import run_shell_command
 from .config import (
     CommandEndpoint,
     Endpoint,
@@ -186,10 +186,7 @@ def _run_command(
 ) -> SdlPayload:
     cwd = _resolve(config_dir, endpoint.cwd or ".")
     try:
-        argv = shlex.split(endpoint.cmd)
-        result = subprocess.run(
-            argv, cwd=cwd, capture_output=True, timeout=timeout_s, check=False
-        )
+        result = run_shell_command(endpoint.cmd, cwd=cwd, timeout_s=timeout_s)
     except subprocess.TimeoutExpired as exc:
         raise ConnectorError(
             f"Command {endpoint.cmd!r} timed out after {timeout_s:g}s"

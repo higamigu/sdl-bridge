@@ -22,7 +22,7 @@
 - `consumer sync` exits `0` all ok, `1` any source failed, `5` config error (as JS `runSyncCommand`).
 - Lockfile is JS lockfile v1, default `.sdl-bridge.lock.json`, cross-process lock `<lockfile>.lock` created `O_EXCL`, stale after 30 s, wait up to 30 s.
 - Existing producer commands, config keys and exit codes are unchanged.
-- Commands from config (`command` source, `custom` output) run with `shlex.split` and `shell=False`; users who need shell features write `sh -c '...'` themselves.
+- Configured commands (`command` sources and `custom` outputs) run through a shell, matching the JS implementation; commands are trusted project configuration. Custom hooks receive `SDL_BRIDGE_SOURCE`, absolute `SDL_BRIDGE_SDL_PATH`, and `SDL_BRIDGE_HASH`.
 - Repo is public: no names from private projects in code, tests, docs or commit messages.
 - Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
@@ -368,7 +368,7 @@ Expected: FAIL
 
 - [ ] **Step 3: Implement `sources.py`**
 
-HTTP via `urllib.request.Request`; `Accept: text/graphql, text/plain, */*`; `If-None-Match` uses the same ETag format as `server._etag_for`; `HTTPError` 304 → `None`, other status → `ConnectorError(status=...)`; `URLError`/timeout → `ConnectorError`. Header-hash mismatch: log a warning via `logging`, keep the computed hash (JS `http.ts` line ~403). Command: `subprocess.run(shlex.split(cmd), cwd=..., capture_output=True, timeout=30)`. `probe_source` mirrors JS `probeHttpEndpoint`/`probeEndpoint` in `guard.ts`: health fetched only for non-static HTTP URLs; schema fetch with `if_none_match_hash=expected_hash` (304 → hash = expected); health present but schema failed → `reachable=True` with `error`.
+HTTP via `urllib.request.Request`; `Accept: text/graphql, text/plain, */*`; `If-None-Match` uses the same ETag format as `server._etag_for`; `HTTPError` 304 → `None`, other status → `ConnectorError(status=...)`; `URLError`/timeout → `ConnectorError`. Header-hash mismatch: log a warning via `logging`, keep the computed hash (JS `http.ts` line ~403). Command: execute trusted configured command through a shell in the resolved cwd, capture output, enforce a 30-second timeout, and terminate the shell process group on POSIX timeout. `probe_source` mirrors JS `probeHttpEndpoint`/`probeEndpoint` in `guard.ts`: health fetched only for non-static HTTP URLs; schema fetch with `if_none_match_hash=expected_hash` (304 → hash = expected); health present but schema failed → `reachable=True` with `error`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -742,7 +742,7 @@ git commit -m "feat(python): codegen for fragments, unions and interfaces"
 
 Behavior:
 - `inputsHash` = SHA-256 of `json.dumps(material, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` with `material = {"version": 1, "sdlHash": ..., "documents": [[display_path, hash_artifact(bytes)], ...sorted], "codegen": {"path", "scalars"} | None, "custom": {"command", "cwd", "outputs"} | None}`.
-- Order per source: fetch (with `If-None-Match` = lock entry hash unless `force`; on 304 read the snapshot from disk, and refetch without `If-None-Match` if it is missing or its artifact hash differs) → short-circuit to `unchanged` when not `force`, hashes and `inputsHash` match the lock entry and every tracked artifact on disk matches → write snapshot bytes exactly → codegen → custom command (`shlex.split`, `cwd`, 5-minute timeout) → `update_source`. Any failure stops that source before the lockfile update.
+- Order per source: fetch (with `If-None-Match` = lock entry hash unless `force`; on 304 read the snapshot from disk, and refetch without `If-None-Match` if it is missing or its artifact hash differs) → short-circuit to `unchanged` when not `force`, hashes and `inputsHash` match the lock entry and every tracked artifact on disk matches → write snapshot bytes exactly → codegen → custom command through a shell (`cwd`, 5-minute timeout, inherited environment plus `SDL_BRIDGE_SOURCE`, absolute `SDL_BRIDGE_SDL_PATH`, and `SDL_BRIDGE_HASH`; terminate process group on POSIX timeout) → `update_source`. Any failure stops that source before the lockfile update.
 - `artifacts` holds the snapshot (when `outputs.sdl` is set), the codegen file and custom outputs, each `hash_artifact` of disk bytes, keyed by display path (JS `runner.ts`). The cache snapshot (no `outputs.sdl`) is not in `artifacts`.
 - `updatedAt` = UTC ISO-8601 with milliseconds and `Z`.
 

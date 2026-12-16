@@ -142,6 +142,44 @@ def test_command_cwd_resolved_against_config_dir(tmp_path):
     assert fetch_sdl(endpoint, tmp_path, environ={}).data == b"work\n"
 
 
+def test_command_source_supports_shell_pipeline_and_cwd_with_spaces(tmp_path):
+    work = tmp_path / "work space"
+    work.mkdir()
+    endpoint = CommandEndpoint(
+        "printf '%s' \"$PWD\" | tr '[:lower:]' '[:upper:]'", "work space"
+    )
+
+    payload = fetch_sdl(endpoint, tmp_path, environ={})
+
+    assert payload.data == str(work).upper().encode()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="process-group termination is POSIX-specific"
+)
+def test_command_timeout_kills_child_process_group(tmp_path):
+    import os
+    import time
+
+    pid_file = tmp_path / "child.pid"
+    command = f"sleep 30 & echo $! > {pid_file}; wait"
+    with pytest.raises(ConnectorError, match="timed out after 0.2s"):
+        fetch_sdl(
+            CommandEndpoint(command, None), tmp_path, environ={}, timeout_s=0.2
+        )
+
+    child_pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail(f"timed out shell left child process {child_pid} running")
+
+
 def test_command_not_found_raises(tmp_path):
     with pytest.raises(ConnectorError):
         fetch_sdl(CommandEndpoint("definitely-not-a-command-xyz", None), tmp_path, environ={})
@@ -390,11 +428,13 @@ def test_probe_timeout_precedence(http_timeouts, tmp_path, endpoint_timeout_ms, 
 def test_command_timeout_precedence(monkeypatch, tmp_path, explicit, expected):
     seen: list[float | None] = []
 
-    def fake_run(argv, **kwargs):
-        seen.append(kwargs.get("timeout"))
-        return subprocess.CompletedProcess(argv, 0, stdout=b"type Query { a: Int }\n", stderr=b"")
+    def fake_run(command, **kwargs):
+        seen.append(kwargs.get("timeout_s"))
+        return subprocess.CompletedProcess(
+            command, 0, stdout=b"type Query { a: Int }\n", stderr=b""
+        )
 
-    monkeypatch.setattr(sources_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(sources_module, "run_shell_command", fake_run)
     fetch_sdl(CommandEndpoint("echo hi", None), tmp_path, environ={}, timeout_s=explicit)
     assert seen == [expected]
 
