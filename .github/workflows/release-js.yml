@@ -92,11 +92,19 @@ jobs:
           path: tarballs
 
       - name: Stage publish @sdl-bridge/* tarballs (Trusted Publishing)
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
+          # npm refuses prerelease publishes without an explicit dist-tag;
+          # prereleases go to `next` so `latest` is never moved by an rc.
+          case "${TAG#js-v}" in
+            *-*) dist_tag=next ;;
+            *) dist_tag=latest ;;
+          esac
           for pkg in sdl-bridge-core sdl-bridge-cli sdl-bridge-unplugin; do
             tgz=$(ls ./tarballs/${pkg}-*.tgz)
-            echo "Staging $tgz..."
-            npm stage publish "$tgz" --access public --provenance
+            echo "Staging $tgz with dist-tag $dist_tag..."
+            npm stage publish "$tgz" --access public --provenance --tag "$dist_tag"
           done
 
   github-release:
