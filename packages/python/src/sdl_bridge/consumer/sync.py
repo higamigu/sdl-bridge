@@ -16,7 +16,7 @@ from graphql import GraphQLError, build_schema
 
 from sdl_bridge.canonical import write_atomic
 
-from ..errors import CodegenError, ConfigError, SdlBridgeError
+from ..errors import CodegenError, ConfigError, ConnectorError, SdlBridgeError
 from .codegen import generate_types
 from .config import ConsumerConfig, SourceConfig
 from .diagnostics import Diagnostic, display_path
@@ -99,9 +99,15 @@ def _format_error(diagnostic: Diagnostic) -> str:
 
 
 def render_artifacts(
-    config: ConsumerConfig, source: SourceConfig, sdl: bytes
+    config: ConsumerConfig,
+    source: SourceConfig,
+    sdl: bytes,
+    documents: Sequence[Path] | None = None,
 ) -> RenderResult:
-    """Generate codegen output in memory (no files when codegen is not configured)."""
+    """Generate codegen output in memory (no files when codegen is not configured).
+
+    ``documents`` is the already-discovered document list; discovered here when omitted.
+    """
     if source.codegen is None:
         return RenderResult({}, [])
     try:
@@ -111,7 +117,7 @@ def render_artifacts(
         raise CodegenError(f"Fetched schema is not valid GraphQL: {message}") from exc
     extraction = extract_documents(
         config.config_dir,
-        _discover(config, source),
+        _discover(config, source) if documents is None else documents,
         source_name=source.name,
         call_names=config.validation.call_names,
         fail_on_warnings=config.validation.fail_on_warnings,
@@ -169,22 +175,25 @@ def _fetch(
     environ: Mapping[str, str],
 ) -> SdlPayload:
     endpoint = source.select_endpoint(ci)
-    use_etag = entry is not None and not force
+    sent_hash = entry.sdl_hash if entry is not None and not force else None
     payload = fetch_sdl(
         endpoint,
         config.config_dir,
         environ=environ,
-        if_none_match_hash=entry.sdl_hash if use_etag and entry else None,
+        if_none_match_hash=sent_hash,
     )
     if payload is not None:
         return payload
-    assert entry is not None
+    # A 304 is only possible when a conditional request was sent (sent_hash set).
     disk = _read_optional(snapshot)
-    if disk is not None and hash_bytes(disk) == entry.sdl_hash:
-        return SdlPayload(disk, entry.sdl_hash)
+    if disk is not None and hash_bytes(disk) == sent_hash:
+        return SdlPayload(disk, sent_hash)
     refetched = fetch_sdl(endpoint, config.config_dir, environ=environ)
-    if refetched is None:  # pragma: no cover - no If-None-Match was sent
-        raise CodegenError("Upstream answered 304 to an unconditional request")
+    if refetched is None:
+        raise ConnectorError(
+            "Upstream answered 304 Not Modified to an unconditional request",
+            status=304,
+        )
     return refetched
 
 
@@ -253,16 +262,15 @@ def _sync_source(
     payload = _fetch(
         config, source, entry, snapshot, ci=ci, force=force, environ=environ
     )
-    inputs_hash = compute_inputs_hash(
-        config, source, payload.hash, _discover(config, source)
-    )
+    documents = _discover(config, source)
+    inputs_hash = compute_inputs_hash(config, source, payload.hash, documents)
     if not force and _is_current(config, entry, snapshot, payload.hash, inputs_hash):
         return SyncOutcome(source.name, "unchanged", f"schema {payload.hash[:12]} unchanged")
 
     write_atomic(snapshot, payload.data)
     tracked: list[Path] = [snapshot] if source.sdl is not None else []
 
-    rendered = render_artifacts(config, source, payload.data)
+    rendered = render_artifacts(config, source, payload.data, documents)
     for path, data in rendered.files.items():
         write_atomic(path, data)
         tracked.append(path)
