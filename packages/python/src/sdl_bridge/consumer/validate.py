@@ -45,7 +45,12 @@ from .diagnostics import (
     build_report,
     display_path,
 )
-from .documents import ExtractedDocument, discover_documents, extract_documents
+from .documents import (
+    ExtractedDocument,
+    discover_documents,
+    extract_documents,
+    offset_position,
+)
 
 _EXCLUDED_RULES = frozenset(
     {
@@ -77,7 +82,7 @@ def load_snapshot_schema(
                 f"Schema snapshot {shown} does not exist.",
                 source=source_name,
                 file=shown,
-                hint="Run `sdl-bridge consumer sync` to fetch it.",
+                hint=f"Run: sdl-bridge consumer sync --source {source_name}",
             )
         ]
     except (OSError, UnicodeDecodeError) as exc:
@@ -93,6 +98,9 @@ def load_snapshot_schema(
     try:
         return build_schema(text), []
     except GraphQLError as exc:
+        line = column = None
+        if exc.positions:
+            line, column = offset_position(text, exc.positions[0])
         return None, [
             Diagnostic(
                 "SDL_INVALID",
@@ -100,6 +108,8 @@ def load_snapshot_schema(
                 f"Schema snapshot {shown} is not a valid GraphQL schema: {exc.message}",
                 source=source_name,
                 file=shown,
+                line=line,
+                column=column,
                 hint="Run `sdl-bridge consumer sync --force` to refetch it.",
             )
         ]
@@ -222,16 +232,14 @@ def _validate_unit(
     return out, used
 
 
-def _validate_document(
-    schema: GraphQLSchema,
-    document: ExtractedDocument,
-    source_name: str,
-    validation: ValidationConfig,
-) -> list[Diagnostic]:
+def _parse_document(
+    document: ExtractedDocument, source_name: str
+) -> tuple[DocumentNode | None, list[Diagnostic]]:
+    """Parse once; a syntax error yields no document and one SYNTAX_ERROR."""
     try:
-        parsed = parse(document.text)
+        return parse(document.text), []
     except GraphQLSyntaxError as error:
-        return [
+        return None, [
             _diagnostic(
                 "SYNTAX_ERROR",
                 "error",
@@ -242,6 +250,14 @@ def _validate_document(
             )
         ]
 
+
+def _validate_document(
+    schema: GraphQLSchema,
+    document: ExtractedDocument,
+    parsed: DocumentNode,
+    source_name: str,
+    validation: ValidationConfig,
+) -> list[Diagnostic]:
     operations = [d for d in parsed.definitions if isinstance(d, OperationDefinitionNode)]
     fragments: dict[str, FragmentDefinitionNode] = {}
     for definition in parsed.definitions:
@@ -313,18 +329,16 @@ def _validate_document(
 
 
 def _duplicate_operations(
-    documents: Sequence[ExtractedDocument], source_name: str, validation: ValidationConfig
+    parsed_documents: Sequence[tuple[ExtractedDocument, DocumentNode]],
+    source_name: str,
+    validation: ValidationConfig,
 ) -> list[Diagnostic]:
     if validation.unique_operation_names == "off":
         return []
     severity = _severity(validation.unique_operation_names, validation.fail_on_warnings)
     seen: dict[str, tuple[str, int | None, int | None]] = {}
     out: list[Diagnostic] = []
-    for document in documents:
-        try:
-            parsed = parse(document.text)
-        except GraphQLSyntaxError:
-            continue
+    for document, parsed in parsed_documents:
         for definition in parsed.definitions:
             if not isinstance(definition, OperationDefinitionNode) or definition.name is None:
                 continue
@@ -356,9 +370,15 @@ def validate_documents(
     validation: ValidationConfig,
 ) -> list[Diagnostic]:
     diagnostics: list[Diagnostic] = []
+    parsed_documents: list[tuple[ExtractedDocument, DocumentNode]] = []
     for document in documents:
-        diagnostics.extend(_validate_document(schema, document, source_name, validation))
-    diagnostics.extend(_duplicate_operations(documents, source_name, validation))
+        parsed, syntax = _parse_document(document, source_name)
+        diagnostics.extend(syntax)
+        if parsed is None:
+            continue
+        parsed_documents.append((document, parsed))
+        diagnostics.extend(_validate_document(schema, document, parsed, source_name, validation))
+    diagnostics.extend(_duplicate_operations(parsed_documents, source_name, validation))
     seen: set[Diagnostic] = set()
     unique: list[Diagnostic] = []
     for diagnostic in diagnostics:
