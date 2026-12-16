@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import textwrap
+import threading
 import uuid
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -67,3 +73,103 @@ def consumer_project(
 ) -> ConsumerProject:
     monkeypatch.chdir(tmp_path)
     return ConsumerProject(tmp_path)
+
+
+class FakeUpstream:
+    """Threaded HTTP server mimicking the producer's v1 endpoints."""
+
+    def __init__(self) -> None:
+        self.sdl: bytes = b"type Query {\n  hello: String\n}\n"
+        self.health_status: str = "ready"
+        self.schema_status: int = 200
+        self.static_path: str = "/schema.graphql"
+        self.schema_hash_header: str | None = None
+        self.requests: list[dict[str, Any]] = []
+        self._stopped = False
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:  # silence stderr
+                pass
+
+            def _send(
+                self, status: int, body: bytes, headers: dict[str, str]
+            ) -> None:
+                self.send_response(status)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if status != 304:
+                    self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                outer.requests.append(
+                    {
+                        "method": "GET",
+                        "path": self.path,
+                        "headers": {k.lower(): v for k, v in self.headers.items()},
+                    }
+                )
+                digest = hashlib.sha256(outer.sdl).hexdigest()
+                if self.path == "/v1/health":
+                    body = json.dumps(
+                        {
+                            "protocolVersion": 1,
+                            "sourceId": "upstream",
+                            "status": outer.health_status,
+                            "hash": digest,
+                        }
+                    ).encode()
+                    self._send(200, body, {"Content-Type": "application/json"})
+                elif self.path == "/v1/schema.graphql":
+                    if outer.schema_status != 200:
+                        self._send(
+                            outer.schema_status,
+                            b'{"error": "unavailable"}',
+                            {"Content-Type": "application/json"},
+                        )
+                        return
+                    etag = f'"sha256-{digest}"'
+                    headers = {
+                        "ETag": etag,
+                        "X-SDL-Hash": outer.schema_hash_header or digest,
+                        "X-SDL-Protocol": "1",
+                        "X-SDL-Source-Id": "upstream",
+                        "Content-Type": "text/plain; charset=utf-8",
+                    }
+                    if self.headers.get("If-None-Match") == etag:
+                        self._send(304, b"", headers)
+                    else:
+                        self._send(200, outer.sdl, headers)
+                elif self.path == outer.static_path:
+                    self._send(
+                        200, outer.sdl, {"Content-Type": "text/plain; charset=utf-8"}
+                    )
+                else:
+                    self._send(404, b"not found", {})
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+@pytest.fixture
+def fake_upstream() -> Iterator[FakeUpstream]:
+    upstream = FakeUpstream()
+    try:
+        yield upstream
+    finally:
+        upstream.stop()
