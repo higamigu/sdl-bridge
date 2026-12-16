@@ -241,3 +241,81 @@ def test_non_executable_definitions_are_invalid_operations():
     assert (d.code, d.severity, d.file) == ("INVALID_OPERATION", "error", "s.graphql")
     assert d.message == "The 'Foo' definition is not executable."
     assert (d.line, d.column) == (2, 3)
+
+
+def test_snapshot_missing_hint_names_the_source(tmp_path):
+    _, [d] = load_snapshot_schema(
+        tmp_path / "missing.graphql", source_name="up", config_dir=tmp_path
+    )
+    assert d.hint == "Run: sdl-bridge consumer sync --source up"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_invalid_snapshot_reports_syntax_error_position(tmp_path, newline):
+    bad = tmp_path / "bad.graphql"
+    bad.write_bytes(newline.join(["type Query {", "  a: ", "}"]).encode())
+    _, [d] = load_snapshot_schema(bad, source_name="up", config_dir=tmp_path)
+    assert (d.code, d.file, d.line, d.column) == ("SDL_INVALID", "bad.graphql", 3, 1)
+    assert "Expected Name" in d.message
+
+
+def test_transitive_missing_fragment_is_unknown_fragment():
+    d = doc("fragment A on Product { ...B }\nquery Q { product(id: 1) { ...A } }")
+    [x] = run([d])
+    assert (x.code, x.severity, x.line, x.column) == ("UNKNOWN_FRAGMENT", "error", 1, 25)
+    assert 'Unknown fragment "B"' in x.message
+
+
+def test_fragment_cycle_is_reported_once():
+    d = doc(
+        "fragment A on Product { ...B } fragment B on Product { ...A } "
+        "query Q { product(id: 1) { ...A } }"
+    )
+    [x] = run([d])
+    assert x.code == "INVALID_OPERATION"
+    assert x.message == "Cannot spread fragment 'A' within itself via 'B'."
+
+
+def test_fail_on_warnings_escalates_lone_anonymous_operation():
+    d = doc("query { ping } query B { ping }")
+    [x] = run([d], lone_anonymous_operation="warn", fail_on_warnings=True)
+    assert x.severity == "error"
+    assert x.message == "This anonymous operation must be the only defined operation."
+
+
+def test_fail_on_warnings_escalates_duplicate_operation_names():
+    a = doc("query Q { ping }", file="a.py")
+    b = doc("query Q { ping }", file="b.py")
+    [x] = run([a, b], unique_operation_names="warn", fail_on_warnings=True)
+    assert (x.code, x.severity, x.file) == ("DUPLICATE_OPERATION", "error", "b.py")
+
+
+def test_shared_bad_fragment_is_reported_once():
+    d = doc(
+        "fragment F on Product { nope } "
+        "query A { product(id: 1) { ...F } } query B { product(id: 2) { ...F } }"
+    )
+    [x] = run([d])
+    assert x.code == "INVALID_OPERATION" and "nope" in x.message
+    assert (x.line, x.column) == (1, 25)
+
+
+def test_fragment_used_only_by_an_unused_fragment_is_also_unused():
+    d = doc("fragment A on Product { ...B } fragment B on Product { id } query Q { ping }")
+    diagnostics = run([d])
+    assert [(x.severity, x.message, x.column) for x in diagnostics] == [
+        ("warning", 'Fragment "A" is never used.', 10),
+        ("warning", 'Fragment "B" is never used.', 41),
+    ]
+
+
+def test_extend_type_is_not_executable():
+    [d] = run([doc("extend type Product { x: Int }")])
+    assert (d.code, d.severity, d.line, d.column) == ("INVALID_OPERATION", "error", 1, 1)
+    assert d.message == "The 'Product' definition is not executable."
+
+
+def test_type_definition_mixed_with_operation_is_reported():
+    [d] = run([doc("type Foo { a: Int } query Q { ping }")])
+    assert (d.code, d.severity, d.line, d.column) == ("INVALID_OPERATION", "error", 1, 1)
+    assert d.message == "The 'Foo' definition is not executable."
