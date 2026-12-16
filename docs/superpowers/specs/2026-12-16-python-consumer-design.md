@@ -293,14 +293,18 @@ JS lockfile v1, unchanged:
       "sdlHash": "<sha256>",
       "sdlPath": "app/clients/upstream/schema.graphql",
       "updatedAt": "<iso8601>",
-      "artifacts": { "app/clients/upstream/types.py": "<sha256>" },
+      "artifacts": {
+        "app/clients/upstream/schema.graphql": "<sha256>",
+        "app/clients/upstream/types.py": "<sha256>"
+      },
       "inputsHash": "<sha256>"
     }
   }
 }
 ```
 
-Paths are POSIX, relative to the `pyproject.toml` directory. Read-modify-write
+As in JS, `artifacts` tracks the snapshot (when `outputs.sdl` is set), the
+codegen file and custom outputs. Paths are POSIX, relative to the `pyproject.toml` directory. Read-modify-write
 holds the same in-process and cross-process locks as JS.
 
 A source name in a lockfile belongs to one tool. If a JS and a Python consumer
