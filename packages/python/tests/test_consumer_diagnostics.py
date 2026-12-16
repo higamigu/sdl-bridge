@@ -49,12 +49,13 @@ def test_display_path_inside_outside_and_equal(tmp_path):
     cfg = tmp_path / "proj"
     (cfg / "app").mkdir(parents=True)
     assert display_path(cfg, cfg / "app" / "a.py") == "app/a.py"
-    assert display_path(cfg, cfg) == cfg.resolve().as_posix()
+    assert display_path(cfg, cfg) == cfg.absolute().as_posix()
     outside = tmp_path / "other" / "b.py"
-    assert display_path(cfg, outside) == outside.resolve().as_posix()
-    # sibling sharing a name prefix is outside, not "../proj2"
+    assert display_path(cfg, outside) == "../other/b.py"
+    # sibling sharing a name prefix is outside
     sibling = tmp_path / "proj2" / "c.py"
-    assert display_path(cfg, sibling) == sibling.resolve().as_posix()
+    assert display_path(cfg, sibling) == "../proj2/c.py"
+    assert display_path(cfg, cfg / "app" / ".." / ".." / "x.graphql") == "../x.graphql"
 
 
 def test_github_format_warning_and_no_file():

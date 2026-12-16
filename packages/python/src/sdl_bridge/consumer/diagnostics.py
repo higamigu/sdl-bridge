@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -147,12 +148,16 @@ def build_report(
 
 
 def display_path(config_dir: Path, path: Path) -> str:
-    """POSIX path relative to ``config_dir`` when inside it, absolute otherwise."""
-    resolved = Path(path).resolve()
+    """Lexical POSIX path relative to ``config_dir`` (``../`` allowed, as in JS).
+
+    Falls back to the absolute POSIX path for ``config_dir`` itself or when no
+    relative path exists (different drive).
+    """
+    target = os.path.abspath(path)
     try:
-        relative = resolved.relative_to(Path(config_dir).resolve())
+        relative = os.path.relpath(target, os.path.abspath(config_dir))
     except ValueError:
-        return resolved.as_posix()
-    if not relative.parts:
-        return resolved.as_posix()
-    return relative.as_posix()
+        return Path(target).as_posix()
+    if relative == os.curdir:
+        return Path(target).as_posix()
+    return Path(relative).as_posix()

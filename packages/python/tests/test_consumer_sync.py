@@ -267,3 +267,34 @@ def test_modified_snapshot_on_304_is_restored(consumer_project, fake_upstream, e
     assert read_lockfile(config.lockfile)["up"].sdl_hash == hash_bytes(SDL)
     [again] = sync_sources(config, environ={})
     assert again.status == "unchanged"
+
+
+def test_sync_snapshot_outside_project_uses_relative_lockfile_path(
+    consumer_project, fake_upstream
+):
+    root = consumer_project.root / "proj"
+    root.mkdir()
+    import os
+
+    os.chdir(root)
+    fake_upstream.sdl = SDL
+    (root / "pyproject.toml").write_text(
+        pyproject(
+            fake_upstream.url, outputs='sdl = { path = "../shared-up.graphql" }\n'
+        ),
+        encoding="utf-8",
+    )
+    (root / "app").mkdir()
+    (root / "app" / "client.py").write_text('gql("query Ping { ping }")\n', encoding="utf-8")
+    config = load_consumer_config()
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "updated", outcome.message
+    assert (consumer_project.root / "shared-up.graphql").read_bytes() == SDL
+    entry = read_lockfile(config.lockfile)["up"]
+    assert entry.sdl_path == "../shared-up.graphql"
+    assert "../shared-up.graphql" in entry.artifacts
+    from sdl_bridge.consumer.guard import run_check
+
+    assert run_check(config, stale_policy="off").exit_code == 0
+    [again] = sync_sources(config, environ={})
+    assert again.status == "unchanged"
