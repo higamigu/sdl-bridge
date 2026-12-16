@@ -15,6 +15,7 @@ from ._version import __version__
 from .adapters.registry import list_adapters
 from .canonical import write_atomic
 from .config import ProjectConfig, load_project_config, resolve_target
+from .consumer.cli import consumer
 from .errors import ConfigError, SdlBridgeError
 from .server import create_app, enforce_bind_safety, is_loopback_host, run_server
 from .watcher import SchemaWatcher
@@ -339,6 +340,9 @@ def adapters(as_json: bool) -> None:
             f"{item['name']}  priority={item['priority']}  "
             f"available={available}  install={hint}"
         )
+
+
+cli.add_command(consumer)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
