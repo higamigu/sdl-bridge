@@ -223,7 +223,8 @@ def _is_current(
 
 def _run_custom(config: ConsumerConfig, source: SourceConfig) -> None:
     custom = source.custom
-    assert custom is not None
+    if custom is None:
+        raise ConfigError(f"Source {source.name!r} has no custom command configured.")
     cwd = config.config_dir / custom.cwd if custom.cwd else config.config_dir
     try:
         result = subprocess.run(
