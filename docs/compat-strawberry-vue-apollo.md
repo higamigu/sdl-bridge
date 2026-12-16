@@ -80,7 +80,7 @@ The workaround works: declare the directives in `validation.clientSchema`, for e
 
 ```graphql
 directive @connection(key: String!, filter: [String!]) on FIELD
-directive @nonreactive on FIELD | FRAGMENT_SPREAD
+directive @nonreactive on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
 directive @defer(if: Boolean, label: String) on FRAGMENT_SPREAD | INLINE_FRAGMENT
 ```
 
