@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import json
+import sys
+
+import pytest
+
+from sdl_bridge.consumer.config import load_consumer_config
+from sdl_bridge.consumer.lockfile import hash_artifact, hash_bytes, read_lockfile
+from sdl_bridge.consumer.sync import render_artifacts, sync_sources
+from sdl_bridge.errors import ConfigError
+
+SDL = b"type Query {\n  ping: String\n  other: Int\n}\n"
+
+
+def pyproject(upstream_url, *, outputs=None, extra="", headers=""):
+    outputs = outputs or (
+        'sdl = { path = "schema/up.graphql" }\n'
+        'codegen = { path = "src/gen/up_types.py" }\n'
+    )
+    return f"""
+        [tool.sdl_bridge.sources.up]
+        source = {{ type = "http", url = "{upstream_url}"{headers} }}
+        documents = ["app/**/*.py"]
+        {extra}
+        [tool.sdl_bridge.sources.up.outputs]
+        {outputs}
+    """
+
+
+def setup(project, upstream, **kwargs):
+    upstream.sdl = SDL
+    project.write_pyproject(pyproject(upstream.url, **kwargs))
+    project.write("app/client.py", 'gql("query Ping { ping }")\n')
+    return load_consumer_config()
+
+
+def test_sync_writes_snapshot_types_and_lockfile(consumer_project, fake_upstream):
+    config = setup(consumer_project, fake_upstream)
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "updated" and outcome.source == "up"
+    snapshot = consumer_project.root / "schema/up.graphql"
+    types = consumer_project.root / "src/gen/up_types.py"
+    assert snapshot.read_bytes() == SDL
+    assert "PingResult" in types.read_text(encoding="utf-8")
+    entry = read_lockfile(config.lockfile)["up"]
+    assert entry.sdl_hash == hash_bytes(SDL)
+    assert entry.sdl_path == "schema/up.graphql"
+    assert entry.artifacts == {
+        "schema/up.graphql": hash_artifact(SDL),
+        "src/gen/up_types.py": hash_artifact(types.read_bytes()),
+    }
+    assert entry.inputs_hash is not None
+    assert entry.updated_at.endswith("Z") and len(entry.updated_at) == 24
+
+
+def test_second_sync_is_unchanged_and_sends_if_none_match(consumer_project, fake_upstream):
+    config = setup(consumer_project, fake_upstream)
+    sync_sources(config, environ={})
+    lock_before = config.lockfile.read_bytes()
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "unchanged"
+    assert config.lockfile.read_bytes() == lock_before
+    last = [r for r in fake_upstream.requests if r["path"] == "/v1/schema.graphql"][-1]
+    assert last["headers"]["if-none-match"] == f'"sha256-{hash_bytes(SDL)}"'
+
+
+def test_force_rewrites(consumer_project, fake_upstream):
+    config = setup(consumer_project, fake_upstream)
+    sync_sources(config, environ={})
+    before = read_lockfile(config.lockfile)["up"]
+    [outcome] = sync_sources(config, force=True, environ={})
+    assert outcome.status == "updated"
+    after = read_lockfile(config.lockfile)["up"]
+    assert after.inputs_hash == before.inputs_hash
+    last = [r for r in fake_upstream.requests if r["path"] == "/v1/schema.graphql"][-1]
+    assert "if-none-match" not in last["headers"]
+
+
+def test_document_change_regenerates_even_on_304(consumer_project, fake_upstream):
+    config = setup(consumer_project, fake_upstream)
+    sync_sources(config, environ={})
+    consumer_project.write("app/client.py", 'gql("query Other { other }")\n')
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "updated"
+    text = (consumer_project.root / "src/gen/up_types.py").read_text(encoding="utf-8")
+    assert "OtherResult" in text and "PingResult" not in text
+
+
+def test_tampered_artifact_is_rewritten(consumer_project, fake_upstream):
+    config = setup(consumer_project, fake_upstream)
+    sync_sources(config, environ={})
+    types = consumer_project.root / "src/gen/up_types.py"
+    good = types.read_bytes()
+    types.write_text("# edited\n", encoding="utf-8")
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "updated" and types.read_bytes() == good
+
+
+def test_missing_snapshot_on_304_refetches(consumer_project, fake_upstream):
+    config = setup(consumer_project, fake_upstream)
+    sync_sources(config, environ={})
+    snapshot = consumer_project.root / "schema/up.graphql"
+    snapshot.unlink()
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "updated" and snapshot.read_bytes() == SDL
+
+
+def test_503_fails_source_and_leaves_files_untouched(consumer_project, fake_upstream):
+    config = setup(consumer_project, fake_upstream)
+    sync_sources(config, environ={})
+    files = [
+        consumer_project.root / "schema/up.graphql",
+        consumer_project.root / "src/gen/up_types.py",
+        config.lockfile,
+    ]
+    before = [f.read_bytes() for f in files]
+    fake_upstream.schema_status = 503
+    [outcome] = sync_sources(config, force=True, environ={})
+    assert outcome.status == "failed" and outcome.message
+    assert [f.read_bytes() for f in files] == before
+
+
+def test_invalid_operation_fails_codegen_and_skips_lockfile(consumer_project, fake_upstream):
+    config = setup(consumer_project, fake_upstream)
+    consumer_project.write("app/client.py", 'gql("query Bad { nope }")\n')
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "failed"
+    assert "app/client.py:1" in outcome.message and "nope" in outcome.message
+    assert not config.lockfile.exists()
+    assert not (consumer_project.root / "src/gen/up_types.py").exists()
+
+
+def test_render_artifacts_raises_on_invalid_documents(consumer_project, fake_upstream):
+    from sdl_bridge.errors import CodegenError
+
+    config = setup(consumer_project, fake_upstream)
+    consumer_project.write("app/client.py", 'gql("query Bad { nope }")\n')
+    with pytest.raises(CodegenError):
+        render_artifacts(config, config.sources["up"], SDL)
+
+
+def test_render_artifacts_empty_without_codegen(consumer_project, fake_upstream):
+    config = setup(
+        consumer_project, fake_upstream, outputs='sdl = { path = "schema/up.graphql" }'
+    )
+    assert render_artifacts(config, config.sources["up"], SDL) == {}
+
+
+def test_custom_command_runs_and_outputs_tracked(consumer_project, fake_upstream):
+    script = (
+        "import pathlib; pathlib.Path('out.txt').write_text('done', encoding='utf-8')"
+    )
+    command = json.dumps(f"{sys.executable} -c \"{script}\"")
+    config = setup(
+        consumer_project,
+        fake_upstream,
+        outputs=(
+            'sdl = { path = "schema/up.graphql" }\n'
+            f'custom = {{ command = {command}, outputs = ["out.txt"] }}'
+        ),
+    )
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "updated", outcome.message
+    entry = read_lockfile(config.lockfile)["up"]
+    assert entry.artifacts["out.txt"] == hash_artifact(b"done")
+    [again] = sync_sources(config, environ={})
+    assert again.status == "unchanged"
+
+
+def test_failing_custom_command_is_failed_outcome(consumer_project, fake_upstream):
+    command = json.dumps(f'{sys.executable} -c "raise SystemExit(3)"')
+    config = setup(
+        consumer_project,
+        fake_upstream,
+        outputs=(
+            'sdl = { path = "schema/up.graphql" }\n'
+            f'custom = {{ command = {command}, outputs = [] }}'
+        ),
+    )
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "failed" and "3" in outcome.message
+    assert not config.lockfile.exists()
+
+
+def test_unset_header_variable_raises_config_error(consumer_project, fake_upstream):
+    config = setup(
+        consumer_project,
+        fake_upstream,
+        headers=', headers = { Authorization = "Bearer ${UPSTREAM_TOKEN}" }',
+    )
+    with pytest.raises(ConfigError, match="UPSTREAM_TOKEN"):
+        sync_sources(config, environ={})
+
+
+def test_header_variable_is_sent_when_set(consumer_project, fake_upstream):
+    config = setup(
+        consumer_project,
+        fake_upstream,
+        headers=', headers = { Authorization = "Bearer ${UPSTREAM_TOKEN}" }',
+    )
+    [outcome] = sync_sources(config, environ={"UPSTREAM_TOKEN": "s3"})
+    assert outcome.status == "updated"
+    assert fake_upstream.requests[-1]["headers"]["authorization"] == "Bearer s3"
+
+
+def test_ci_flag_uses_ci_source(consumer_project, fake_upstream, tmp_path):
+    ci_sdl = tmp_path / "ci.graphql"
+    ci_sdl.write_bytes(b"type Query {\n  ping: String\n}\n")
+    config = setup(
+        consumer_project,
+        fake_upstream,
+        extra=f'ci_source = {{ type = "file", path = {json.dumps(str(ci_sdl))} }}',
+    )
+    [outcome] = sync_sources(config, ci=True, environ={})
+    assert outcome.status == "updated"
+    assert (consumer_project.root / "schema/up.graphql").read_bytes() == ci_sdl.read_bytes()
+    assert fake_upstream.requests == []
+
+
+def test_cache_snapshot_when_no_sdl_output(consumer_project, fake_upstream):
+    config = setup(
+        consumer_project, fake_upstream, outputs='codegen = { path = "src/gen/up_types.py" }'
+    )
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "updated"
+    cache = consumer_project.root / ".sdl-bridge/cache/up.schema.graphql"
+    assert cache.read_bytes() == SDL
+    entry = read_lockfile(config.lockfile)["up"]
+    assert entry.sdl_path == ".sdl-bridge/cache/up.schema.graphql"
+    assert list(entry.artifacts) == ["src/gen/up_types.py"]
+    [again] = sync_sources(config, environ={})
+    assert again.status == "unchanged"
+
+
+def test_failure_does_not_stop_other_sources(consumer_project, fake_upstream):
+    fake_upstream.sdl = SDL
+    consumer_project.write_pyproject(
+        f"""
+        [tool.sdl_bridge.sources.bad]
+        source = {{ type = "file", path = "missing.graphql" }}
+        documents = ["app/**/*.py"]
+        [tool.sdl_bridge.sources.bad.outputs]
+        sdl = {{ path = "schema/bad.graphql" }}
+        [tool.sdl_bridge.sources.good]
+        source = {{ type = "http", url = "{fake_upstream.url}" }}
+        documents = ["app/**/*.py"]
+        [tool.sdl_bridge.sources.good.outputs]
+        sdl = {{ path = "schema/good.graphql" }}
+        """
+    )
+    config = load_consumer_config()
+    outcomes = sync_sources(config, environ={})
+    assert [(o.source, o.status) for o in outcomes] == [("bad", "failed"), ("good", "updated")]
+    assert [o.source for o in sync_sources(config, names=["good"], environ={})] == ["good"]

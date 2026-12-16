@@ -1,0 +1,310 @@
+"""``sync`` pipeline: fetch -> snapshot -> codegen -> custom command -> lockfile."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from graphql import GraphQLError, build_schema
+
+from sdl_bridge.canonical import write_atomic
+
+from ..errors import CodegenError, ConfigError, SdlBridgeError
+from .codegen import generate_types
+from .config import ConsumerConfig, SourceConfig
+from .diagnostics import Diagnostic, display_path
+from .documents import discover_documents, extract_documents
+from .lockfile import (
+    LockEntry,
+    hash_artifact,
+    hash_bytes,
+    read_lockfile,
+    update_source,
+)
+from .sources import SdlPayload, fetch_sdl
+from .validate import generated_paths, validate_documents
+
+CUSTOM_TIMEOUT_S = 300.0
+INPUTS_HASH_VERSION = 1
+_MAX_REPORTED_ERRORS = 5
+
+
+@dataclass(frozen=True)
+class SyncOutcome:
+    source: str
+    status: Literal["updated", "unchanged", "failed"]
+    message: str
+
+
+def _discover(config: ConsumerConfig, source: SourceConfig) -> list[Path]:
+    return discover_documents(
+        config.config_dir, source.documents, generated_paths(config, source)
+    )
+
+
+def compute_inputs_hash(
+    config: ConsumerConfig,
+    source: SourceConfig,
+    sdl_hash: str,
+    documents: Sequence[Path],
+) -> str:
+    entries = sorted(
+        [display_path(config.config_dir, doc), hash_artifact(Path(doc).read_bytes())]
+        for doc in documents
+    )
+    material = {
+        "version": INPUTS_HASH_VERSION,
+        "sdlHash": sdl_hash,
+        "documents": entries,
+        "codegen": (
+            {"path": source.codegen.path, "scalars": source.codegen.scalars}
+            if source.codegen is not None
+            else None
+        ),
+        "custom": (
+            {
+                "command": source.custom.command,
+                "cwd": source.custom.cwd,
+                "outputs": list(source.custom.outputs),
+            }
+            if source.custom is not None
+            else None
+        ),
+    }
+    encoded = json.dumps(
+        material, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hash_bytes(encoded.encode("utf-8"))
+
+
+def _format_error(diagnostic: Diagnostic) -> str:
+    where = diagnostic.file or "<unknown>"
+    if diagnostic.line is not None:
+        where += f":{diagnostic.line}"
+    return f"{where} {diagnostic.message}"
+
+
+def render_artifacts(
+    config: ConsumerConfig, source: SourceConfig, sdl: bytes
+) -> dict[Path, bytes]:
+    """Generate codegen output in memory (``{}`` when codegen is not configured)."""
+    if source.codegen is None:
+        return {}
+    try:
+        schema = build_schema(sdl.decode("utf-8"))
+    except (GraphQLError, UnicodeDecodeError) as exc:
+        message = getattr(exc, "message", None) or str(exc)
+        raise CodegenError(f"Fetched schema is not valid GraphQL: {message}") from exc
+    extraction = extract_documents(
+        config.config_dir,
+        _discover(config, source),
+        source_name=source.name,
+        call_names=config.validation.call_names,
+        fail_on_warnings=config.validation.fail_on_warnings,
+    )
+    diagnostics = [
+        *extraction.diagnostics,
+        *validate_documents(
+            schema,
+            extraction.documents,
+            source_name=source.name,
+            validation=config.validation,
+        ),
+    ]
+    errors = [d for d in diagnostics if d.severity == "error"]
+    if errors:
+        shown = "; ".join(_format_error(d) for d in errors[:_MAX_REPORTED_ERRORS])
+        more = len(errors) - _MAX_REPORTED_ERRORS
+        suffix = f" (and {more} more)" if more > 0 else ""
+        raise CodegenError(
+            f"Cannot generate types: {len(errors)} invalid document(s): {shown}{suffix}"
+        )
+    result = generate_types(
+        schema,
+        extraction.documents,
+        source_name=source.name,
+        scalars=source.codegen.scalars,
+        min_python=config.min_python,
+    )
+    return {config.config_dir / source.codegen.path: result.text.encode("utf-8")}
+
+
+def _timestamp() -> str:
+    now = datetime.now(timezone.utc)
+    return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+
+
+def _read_optional(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _fetch(
+    config: ConsumerConfig,
+    source: SourceConfig,
+    entry: LockEntry | None,
+    snapshot: Path,
+    *,
+    ci: bool,
+    force: bool,
+    environ: Mapping[str, str],
+) -> SdlPayload:
+    endpoint = source.select_endpoint(ci)
+    use_etag = entry is not None and not force
+    payload = fetch_sdl(
+        endpoint,
+        config.config_dir,
+        environ=environ,
+        if_none_match_hash=entry.sdl_hash if use_etag and entry else None,
+    )
+    if payload is not None:
+        return payload
+    assert entry is not None
+    shown = display_path(config.config_dir, snapshot)
+    disk = _read_optional(snapshot)
+    if disk is not None and (
+        hash_bytes(disk) == entry.sdl_hash
+        or (shown in entry.artifacts and hash_artifact(disk) == entry.artifacts[shown])
+    ):
+        return SdlPayload(disk, entry.sdl_hash)
+    refetched = fetch_sdl(endpoint, config.config_dir, environ=environ)
+    if refetched is None:  # pragma: no cover - no If-None-Match was sent
+        raise CodegenError("Upstream answered 304 to an unconditional request")
+    return refetched
+
+
+def _is_current(
+    config: ConsumerConfig,
+    entry: LockEntry | None,
+    snapshot: Path,
+    sdl_hash: str,
+    inputs_hash: str,
+) -> bool:
+    if (
+        entry is None
+        or entry.sdl_hash != sdl_hash
+        or entry.sdl_path != display_path(config.config_dir, snapshot)
+        or entry.inputs_hash != inputs_hash
+    ):
+        return False
+    disk = _read_optional(snapshot)
+    if disk is None or hash_bytes(disk) != sdl_hash:
+        return False
+    for artifact, expected in entry.artifacts.items():
+        data = _read_optional(config.config_dir / artifact)
+        if data is None or hash_artifact(data) != expected:
+            return False
+    return True
+
+
+def _run_custom(config: ConsumerConfig, source: SourceConfig) -> None:
+    custom = source.custom
+    assert custom is not None
+    cwd = config.config_dir / custom.cwd if custom.cwd else config.config_dir
+    try:
+        result = subprocess.run(
+            shlex.split(custom.command),
+            cwd=cwd,
+            capture_output=True,
+            timeout=CUSTOM_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CodegenError(
+            f"Custom command {custom.command!r} timed out after {CUSTOM_TIMEOUT_S:g}s"
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise CodegenError(f"Could not run custom command {custom.command!r}: {exc}") from exc
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise CodegenError(
+            f"Custom command {custom.command!r} exited with code {result.returncode}"
+            + (f": {stderr}" if stderr else "")
+        )
+
+
+def _sync_source(
+    config: ConsumerConfig,
+    source: SourceConfig,
+    *,
+    ci: bool,
+    force: bool,
+    environ: Mapping[str, str],
+) -> SyncOutcome:
+    snapshot = source.snapshot_path(config.config_dir)
+    snapshot_shown = display_path(config.config_dir, snapshot)
+    entry = read_lockfile(config.lockfile).get(source.name)
+
+    payload = _fetch(
+        config, source, entry, snapshot, ci=ci, force=force, environ=environ
+    )
+    inputs_hash = compute_inputs_hash(
+        config, source, payload.hash, _discover(config, source)
+    )
+    if not force and _is_current(config, entry, snapshot, payload.hash, inputs_hash):
+        return SyncOutcome(source.name, "unchanged", f"schema {payload.hash[:12]} unchanged")
+
+    write_atomic(snapshot, payload.data)
+    tracked: list[Path] = [snapshot] if source.sdl is not None else []
+
+    for path, data in render_artifacts(config, source, payload.data).items():
+        write_atomic(path, data)
+        tracked.append(path)
+
+    if source.custom is not None:
+        _run_custom(config, source)
+        for output in source.custom.outputs:
+            path = config.config_dir / output
+            if not path.is_file():
+                raise CodegenError(
+                    f"Custom command {source.custom.command!r} did not produce {output}"
+                )
+            tracked.append(path)
+
+    artifacts = {
+        display_path(config.config_dir, path): hash_artifact(path.read_bytes())
+        for path in tracked
+    }
+    update_source(
+        config.lockfile,
+        source.name,
+        LockEntry(
+            sdl_hash=payload.hash,
+            sdl_path=snapshot_shown,
+            updated_at=_timestamp(),
+            artifacts=artifacts,
+            inputs_hash=inputs_hash,
+        ),
+    )
+    return SyncOutcome(
+        source.name, "updated", f"schema {payload.hash[:12]} written to {snapshot_shown}"
+    )
+
+
+def sync_sources(
+    config: ConsumerConfig,
+    *,
+    names: Sequence[str] | None = None,
+    ci: bool = False,
+    force: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> list[SyncOutcome]:
+    env = os.environ if environ is None else environ
+    outcomes: list[SyncOutcome] = []
+    for source in config.selected(names):
+        try:
+            outcomes.append(_sync_source(config, source, ci=ci, force=force, environ=env))
+        except ConfigError:
+            raise
+        except (SdlBridgeError, OSError) as exc:
+            outcomes.append(SyncOutcome(source.name, "failed", str(exc)))
+    return outcomes
