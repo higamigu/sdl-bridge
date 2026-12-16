@@ -1,0 +1,48 @@
+name: Test (Python)
+
+# Reusable: called by ci.yml and release-python.yml so a release runs exactly
+# the same matrix as CI.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Floor: the oldest versions pyproject.toml claims to support.
+          - label: floor
+            python: "3.10"
+            strawberry: "0.328.0"
+            graphql: "3.3.0"
+          - label: latest
+            python: "3.12"
+            strawberry: "latest"
+            graphql: "latest"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "${{ matrix.python }}"
+          cache-dependency-glob: "packages/python/pyproject.toml"
+
+      - name: Install dependencies & run pytest
+        working-directory: packages/python
+        env:
+          STRAWBERRY_VERSION: ${{ matrix.strawberry }}
+          GRAPHQL_VERSION: ${{ matrix.graphql }}
+        run: |
+          unset VIRTUAL_ENV
+          uv venv
+          uv pip install -e ".[dev]"
+          if [ "$STRAWBERRY_VERSION" != "latest" ]; then
+            uv pip install "strawberry-graphql==$STRAWBERRY_VERSION" "graphql-core==$GRAPHQL_VERSION"
+          fi
+          .venv/bin/pytest -q

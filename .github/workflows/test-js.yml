@@ -1,0 +1,47 @@
+name: Test (JS/TS)
+
+# Reusable: called by ci.yml, release-js.yml and release-python.yml.
+# The E2E suite drives the Python server from packages/python, so this also
+# installs the Python package from source.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: typecheck, build & E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          cache-dependency-glob: "packages/python/pyproject.toml"
+
+      - name: Install Python package for E2E
+        working-directory: packages/python
+        run: |
+          unset VIRTUAL_ENV
+          uv venv
+          uv pip install -e ".[dev]"
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: "12.28.0"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: packages/js/pnpm-lock.yaml
+
+      - name: Install, typecheck, build & test
+        working-directory: packages/js
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+          pnpm test

@@ -5,75 +5,82 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: Python & JS/TS + E2E
+  changes:
+    name: Detect changed packages
     runs-on: ubuntu-latest
+    outputs:
+      python: ${{ steps.filter.outputs.python }}
+      js: ${{ steps.filter.outputs.js }}
     steps:
       - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v10.4.2
         with:
-          python-version: "3.12"
-          cache-dependency-glob: "packages/python/pyproject.toml"
+          fetch-depth: 0
 
-      - name: Install Python package & run pytest
-        working-directory: packages/python
+      - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
-          unset VIRTUAL_ENV
-          uv venv
-          uv pip install -e ".[dev]"
-          .venv/bin/pytest -q
+          if [ "$EVENT_NAME" = "pull_request" ]; then base="$PR_BASE"; else base="$PUSH_BEFORE"; fi
 
-      - uses: pnpm/action-setup@v6
-        with:
-          version: "12.28.0"
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-          cache: pnpm
-          cache-dependency-path: packages/js/pnpm-lock.yaml
-
-      - name: Install, typecheck, build & test JS/TS + E2E
-        working-directory: packages/js
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm typecheck
-          pnpm build
-          pnpm test
-
-  python-compat:
-    name: Python compat (${{ matrix.label }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: floor
-            python: "3.10"
-            strawberry: "0.328.0"
-            graphql: "3.3.0"
-          - label: latest
-            python: "3.12"
-            strawberry: "latest"
-            graphql: "latest"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
-        with:
-          python-version: "${{ matrix.python }}"
-      - name: Install pinned Python dependencies
-        working-directory: packages/python
-        run: |
-          unset VIRTUAL_ENV
-          uv venv
-          uv pip install -e ".[dev]"
-          if [ "${{ matrix.strawberry }}" != "latest" ]; then
-            uv pip install "strawberry-graphql==${{ matrix.strawberry }}" "graphql-core==${{ matrix.graphql }}"
+          # No usable base (manual run, new branch, force push): test everything.
+          if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "No usable base commit; running all suites."
+            echo "python=true" >> "$GITHUB_OUTPUT"
+            echo "js=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          .venv/bin/pytest -q
+
+          python=false
+          js=false
+          while IFS= read -r file; do
+            case "$file" in
+              # The JS E2E suite drives the Python server, so Python changes run both.
+              packages/python/*) python=true; js=true ;;
+              packages/js/*) js=true ;;
+              # The wire protocol and CI config affect both sides.
+              protocol/*|.github/workflows/*) python=true; js=true ;;
+            esac
+          done < <(git diff --name-only "$base" HEAD)
+
+          echo "python=$python js=$js"
+          echo "python=$python" >> "$GITHUB_OUTPUT"
+          echo "js=$js" >> "$GITHUB_OUTPUT"
+
+  python:
+    name: Python
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    uses: ./.github/workflows/test-python.yml
+
+  js:
+    name: JS/TS
+    needs: changes
+    if: needs.changes.outputs.js == 'true'
+    uses: ./.github/workflows/test-js.yml
+
+  # Single stable check for branch protection: passes when every suite that
+  # ran passed, and when a suite was skipped because nothing it covers changed.
+  result:
+    name: CI result
+    needs: [changes, python, js]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ needs.changes.result }} ${{ needs.python.result }} ${{ needs.js.result }}
+        run: |
+          echo "Results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "A required job ended with: $result"; exit 1 ;;
+            esac
+          done
