@@ -145,3 +145,50 @@ def test_sync_prints_codegen_warnings(consumer_project, fake_upstream):
     result = invoke("sync")
     assert result.exit_code == 0
     assert "up: warning: Custom scalars generated as Any: Money" in result.output
+
+
+def test_config_error_json_format_writes_failure_report_to_stdout(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for command in ("validate", "check"):
+        result = invoke(command, "--format", "json")
+        assert result.exit_code == 5
+        payload = json.loads(result.stdout)
+        assert payload["ok"] is False and payload["exitCode"] == 5
+        [diag] = payload["diagnostics"]
+        assert diag["code"] == "CONFIG_ERROR" and "pyproject.toml" in diag["message"]
+
+
+def test_config_error_github_format_writes_annotation(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result = invoke("check", "--format", "github")
+    assert result.exit_code == 5
+    assert result.stdout.startswith("::error::")
+
+
+def test_lockfile_error_json_format(consumer_project):
+    _setup(consumer_project)
+    _snapshot(consumer_project)
+    (consumer_project.root / ".sdl-bridge.lock.json").write_text("{not json", encoding="utf-8")
+    result = invoke("check", "--offline", "--format", "json")
+    assert result.exit_code == 5
+    assert json.loads(result.stdout)["diagnostics"][0]["code"] == "LOCKFILE_INVALID"
+
+
+def test_offline_conflict_json_is_failure_report(consumer_project):
+    _setup(consumer_project)
+    _snapshot(consumer_project)
+    result = invoke("check", "--offline", "--stale-policy", "strict", "--format", "json")
+    assert result.exit_code == 5
+    assert json.loads(result.stdout)["diagnostics"][0]["code"] == "CONFIG_ERROR"
+
+
+def test_usage_errors_exit_5_not_2(consumer_project):
+    _setup(consumer_project)
+    assert invoke("validate", "--format", "xml").exit_code == 5
+    assert invoke("check", "--no-such-flag").exit_code == 5
+    assert invoke("nope").exit_code == 5
+    assert invoke("--bogus").exit_code == 5
+
+
+def test_producer_usage_errors_unchanged():
+    assert CliRunner().invoke(cli, ["check", "--no-such-flag"]).exit_code == 2

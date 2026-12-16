@@ -11,6 +11,7 @@ import click
 
 from ..errors import ConfigError, LockfileError
 from .config import load_consumer_config
+from .diagnostics import Diagnostic, build_report
 from .formatters import format_report
 from .guard import run_check
 from .sync import sync_sources
@@ -27,6 +28,16 @@ def _die(message: str) -> NoReturn:
     raise SystemExit(5)
 
 
+def _fail(message: str, code: str, kwargs: dict[str, Any]) -> NoReturn:
+    """Exit 5; with ``--format json|github`` also write a failure report to stdout (as JS)."""
+    fmt = kwargs.get("fmt")
+    if fmt in ("json", "github"):
+        report = build_report({}, [Diagnostic(code, "error", message)])
+        click.echo(format_report(report, fmt), nl=False)
+        raise SystemExit(report.exit_code)
+    _die(message)
+
+
 def _guarded(func: F) -> F:
     """Map config/lockfile errors and unexpected failures to exit code 5."""
 
@@ -34,12 +45,14 @@ def _guarded(func: F) -> F:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return func(*args, **kwargs)
-        except (ConfigError, LockfileError) as exc:
-            _die(str(exc))
+        except ConfigError as exc:
+            _fail(str(exc), "CONFIG_ERROR", kwargs)
+        except LockfileError as exc:
+            _fail(str(exc), "LOCKFILE_INVALID", kwargs)
         except (click.exceptions.Exit, click.Abort, SystemExit):
             raise
         except Exception as exc:  # noqa: BLE001
-            _die(f"sdl-bridge: RUNTIME_ERROR: {exc}")
+            _fail(f"sdl-bridge: RUNTIME_ERROR: {exc}", "RUNTIME_ERROR", kwargs)
 
     return wrapper  # type: ignore[return-value]
 
@@ -53,7 +66,30 @@ def _source_option(func: F) -> F:
     )(func)
 
 
-@click.group()
+def _usage_to_config_error(exc: click.UsageError) -> click.UsageError:
+    # Exit 2 means "stale source" in the consumer's exit-code contract.
+    if not isinstance(exc, getattr(click.exceptions, "NoArgsIsHelpError", ())):
+        exc.exit_code = 5
+    return exc
+
+
+class _ConsumerGroup(click.Group):
+    """Reports usage errors with the config-error exit code (5), not click's 2."""
+
+    def make_context(self, *args: Any, **kwargs: Any) -> click.Context:
+        try:
+            return super().make_context(*args, **kwargs)
+        except click.UsageError as exc:
+            raise _usage_to_config_error(exc) from exc
+
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except click.UsageError as exc:
+            raise _usage_to_config_error(exc) from exc
+
+
+@click.group(cls=_ConsumerGroup)
 def consumer() -> None:
     """Sync, validate and guard GraphQL operations against upstream schemas."""
 
@@ -117,7 +153,7 @@ def check(
     """Validate, then guard against tampering and stale sources."""
 
     if offline and stale_policy not in (None, "off"):
-        _die("--offline cannot be combined with --stale-policy other than off.")
+        raise ConfigError("--offline cannot be combined with --stale-policy other than off.")
     policy = "off" if offline else stale_policy
     config = load_consumer_config()
     report = run_check(
