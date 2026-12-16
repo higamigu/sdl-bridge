@@ -7,6 +7,7 @@ Python call site sends exactly the string it wraps.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -374,7 +375,8 @@ def generated_paths(config: ConsumerConfig, source: SourceConfig) -> set[Path]:
         paths.add(config.config_dir / source.codegen.path)
     if source.custom is not None:
         paths.update(config.config_dir / output for output in source.custom.outputs)
-    return {path.resolve() for path in paths}
+    # Lexical (no symlink resolution), matching discover_documents.
+    return {Path(os.path.abspath(path)) for path in paths}
 
 
 def validate_source(config: ConsumerConfig, source: SourceConfig) -> SourceReport:

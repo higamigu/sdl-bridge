@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from sdl_bridge.consumer.documents import (
     ExtractedDocument,
     discover_documents,
@@ -193,3 +195,66 @@ def test_crlf_python_reports_same_positions_as_lf(tmp_path):
     assert [(d.line, d.column, d.exact) for d in a] == [(d.line, d.column, d.exact) for d in b]
     assert a[0].exact and b[0].exact
     assert b[0].map_location(3, 9) == a[0].map_location(3, 9)
+
+
+def test_unreadable_file_message_does_not_claim_utf8(tmp_path):
+    directory = tmp_path / "dir.graphql"
+    directory.mkdir()
+    bad = tmp_path / "bad.graphql"
+    bad.write_bytes(b"query \xff { a }")
+    result = _extract(tmp_path, [directory, bad])
+    unreadable, undecodable = result.diagnostics
+    assert unreadable.code == "DOCUMENT_PARSE_ERROR" and unreadable.file == "dir.graphql"
+    assert unreadable.message.startswith("Cannot read dir.graphql:")
+    assert "UTF-8" not in unreadable.message
+    assert undecodable.message.startswith("Cannot read bad.graphql as UTF-8:")
+
+
+def test_discover_exclusion_is_lexical_for_symlinked_dirs(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    elsewhere = tmp_path / "node_modules" / "shared"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "q.graphql").write_text("query Q { a }")
+    (elsewhere / "types.py").write_text("")
+    try:
+        (project / "docs").symlink_to(elsewhere, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not supported here")
+    # The real directory sits under a node_modules segment outside the project,
+    # but lexically the files live at project/docs: they must not be excluded.
+    found = discover_documents(project, ["docs/*"], ignore={project / "docs" / "types.py"})
+    assert found == [project / "docs" / "q.graphql"]
+    # An exclusion spelled through the link hits the same lexical path.
+    found = discover_documents(project, ["docs/*"], ignore={project / "docs" / "q.graphql"})
+    assert found == [project / "docs" / "types.py"]
+
+
+def test_dynamic_document_column_follows_the_argument(tmp_path):
+    f = tmp_path / "d.py"
+    f.write_text('é = 1; X = gql(build())\nY = helpers.gql(  name)\n', encoding="utf-8")
+    result = _extract(tmp_path, [f])
+    assert [(d.code, d.line, d.column) for d in result.diagnostics] == [
+        ("DYNAMIC_DOCUMENT", 1, 16),
+        ("DYNAMIC_DOCUMENT", 2, 19),
+    ]
+
+
+def test_raw_triple_quoted_string_is_exact(tmp_path):
+    f = tmp_path / "r.py"
+    f.write_text('X = gql(r"""\n    query R {\n        r\n    }\n""")\n')
+    [doc] = _extract(tmp_path, [f]).documents
+    assert doc.exact is True
+    assert doc.text == "\n    query R {\n        r\n    }\n"
+    assert (doc.line, doc.column) == (1, 13)
+    assert doc.map_location(3, 9) == (3, 9)
+
+
+def test_multiline_implicit_concatenation_is_inexact(tmp_path):
+    f = tmp_path / "c.py"
+    f.write_text('X = gql(\n    "query A {"\n    " a "\n    "}"\n)\n')
+    [doc] = _extract(tmp_path, [f]).documents
+    assert doc.text == "query A { a }"
+    assert doc.exact is False
+    assert (doc.line, doc.column) == (2, 6)
+    assert doc.map_location(1, 9) == (2, 6)
