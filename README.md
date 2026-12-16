@@ -20,7 +20,7 @@ Dev-only GraphQL SDL synchronization and validation tool that eliminates backend
 
 | Package | Registry | Description |
 |---|---|---|
-| `sdl-bridge` (`sdl-bridge[strawberry]`) | PyPI | Python dev watcher, HTTP/SSE server (`/v1/*`), exporter, snapshot/breaking-change checker, and `pytest` helpers |
+| `sdl-bridge` (`sdl-bridge[strawberry]`) | PyPI | Python dev watcher, HTTP/SSE server (`/v1/*`), exporter, snapshot/breaking-change checker, `consumer` commands (sync, offline operation validation, `TypedDict` codegen), and `pytest` helpers |
 | `@sdl-bridge/core` | npm | Multi-source watcher engine, lockfile v1, atomic FS, codegen/custom pipeline, offline validator, and guard |
 | `@sdl-bridge/cli` | npm | Frontend CLI (`watch`, `sync`, `validate`, `check`) with `text`, `json`, and `github` formatters |
 | `@sdl-bridge/unplugin` | npm | Bundler plugins for Vite, Webpack, Rspack, and Rollup |
@@ -111,6 +111,82 @@ export default defineConfig({
   plugins: [sdlBridge({ watchInDev: true, validateOnBuild: false })],
 });
 ```
+
+---
+
+## Python Consumer (backend-to-backend)
+
+A Python service that calls another service's GraphQL API can validate its operations against that service's schema, offline, in pre-commit and CI. The command group is `sdl-bridge consumer`; it mirrors the JS consumer (same policies, exit codes and lockfile format). Production code never imports `sdl_bridge`.
+
+```toml
+[tool.sdl_bridge.sources.upstream]
+source = { type = "http", url = "http://upstream:4099", headers = { Authorization = "Bearer ${UPSTREAM_TOKEN}" } }
+ci_source = { type = "http", url = "https://artifacts.example.com/upstream/schema.graphql" }  # optional, used with --ci
+documents = ["app/**/*.py", "app/**/*.graphql"]
+stale_policy = "strict"                                  # optional per-source override
+
+[tool.sdl_bridge.sources.upstream.outputs]
+sdl = { path = "app/clients/upstream/schema.graphql" }   # committed snapshot
+codegen = { path = "app/clients/upstream/types.py", scalars = { DateTime = "str" } }  # optional
+
+[tool.sdl_bridge.validation]                             # optional
+call_names = ["gql", "graphql"]
+```
+
+Source types: `http` (an sdl-bridge server base URL or a direct SDL URL; `headers` support `${VAR}`, resolved only when the source is contacted), `file` (`path`), and `command` (`cmd`, `cwd`). Commands from config (`command` sources, the `custom` output hook) run without a shell (`shlex.split`); for pipes or redirects write an explicit `sh -c '...'`.
+
+Operations are found statically (`ast`, nothing is imported) in `.graphql`/`.gql` files and in the first string-literal argument of calls named in `call_names`. Define the marker in your project:
+
+```python
+def gql(document: str) -> str:
+    return document
+```
+
+Dynamic strings (f-strings, variables) produce a `DYNAMIC_DOCUMENT` warning; silence one with `# sdl-bridge-ignore` on the call line or the line above.
+
+| Command | Purpose |
+|---|---|
+| `sdl-bridge consumer sync [--source NAME] [--ci] [--force]` | Fetch snapshots, run codegen and `custom`, update `.sdl-bridge.lock.json` |
+| `sdl-bridge consumer validate [--source NAME] [--format text\|json\|github]` | Offline validation against the local snapshots |
+| `sdl-bridge consumer check [--source NAME] [--ci] [--stale-policy MODE] [--offline] [--no-tamper-check] [--artifacts] [--format ...]` | `validate` + tamper check + stale policy; `--artifacts` also fails on stale generated types |
+
+Exit codes: `0` ok, `1` invalid operations, `2` stale schema, `3` tampered or stale artifact, `4` source unreachable (strict), `5` config/snapshot/internal error; precedence `5 > 3 > 1 > 4 > 2 > 0`, warnings never change the code. `sync` exits `0` when all sources succeed, `1` when any fails, `5` on config errors.
+
+**Self-contained fragments.** Unlike the JS consumer, every document must define the fragments it spreads: a call site sends exactly the string it wraps, so a spread of a fragment defined elsewhere would pass `check` and be rejected by the upstream server. Otherwise the check reports `UNKNOWN_FRAGMENT`.
+
+**Codegen.** With `outputs.codegen`, each named operation gets `<Op>Variables`, `<Op>Result` and `<Op>Response` `TypedDict`s (enums become `Literal`s). The module imports only from `typing` and is deterministic. `scalars` values are limited to builtins and `typing` names; unmapped custom scalars become `Any` with a warning. Anonymous operations get no types.
+
+Type checkers reject assigning a plain `dict` to a `TypedDict`, so let the HTTP helper return `Any` or use `typing.cast`:
+
+```python
+def post_graphql(payload: dict) -> Any: ...
+
+response: ProductByIdResponse = post_graphql({
+    "query": gql("query ProductById($id: ID!) { product(id: $id) { id name } }"),
+    "variables": variables,
+})
+# or: response = cast(ProductByIdResponse, post_graphql(...))
+```
+
+**Containers and CI.** `serve` binds to loopback; for another container to reach the upstream service, start it with `--host 0.0.0.0 --allow-remote` (dev only) and use its network name in `source.url`. CI usually cannot reach a dev container: run `sdl-bridge consumer check --offline`, or point `ci_source` at a schema the upstream publishes.
+
+Pre-commit hook (`sdl-bridge-consumer-check`) and pytest helper:
+
+```yaml
+- repo: https://github.com/higamigu/sdl-bridge
+  rev: py-v<version>
+  hooks:
+    - id: sdl-bridge-consumer-check
+```
+
+```python
+from sdl_bridge.testing import assert_operations_valid
+
+def test_operations_valid():
+    assert_operations_valid()            # or assert_operations_valid("upstream", config_dir=".")
+```
+
+Details: [DESIGN.md section 10](docs/DESIGN.md) and the [design spec](docs/superpowers/specs/2026-12-16-python-consumer-design.md).
 
 ---
 

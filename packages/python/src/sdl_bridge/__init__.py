@@ -6,6 +6,7 @@ __all__ = [
     "ExtractedSchema",
     "__version__",
     "assert_no_breaking_changes",
+    "assert_operations_valid",
     "assert_schema_matches_snapshot",
     "assert_schema_valid",
     "extract_schema",
@@ -14,6 +15,7 @@ __all__ = [
 _TESTING_EXPORTS = {
     "ExtractedSchema",
     "assert_no_breaking_changes",
+    "assert_operations_valid",
     "assert_schema_matches_snapshot",
     "assert_schema_valid",
     "extract_schema",

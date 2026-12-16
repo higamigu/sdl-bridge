@@ -196,3 +196,57 @@ def test_assert_no_breaking_changes_missing_baseline(project) -> None:
         assert_no_breaking_changes(target, project.root / "missing.graphql")
 
     assert "Could not read baseline" in str(excinfo.value)
+
+
+CONSUMER_SDL = "type Query {\n  ping: String\n}\n"
+
+
+def _consumer_setup(consumer_project, op: str) -> None:
+    consumer_project.write_pyproject(
+        """
+        [tool.sdl_bridge.sources.up]
+        source = { type = "file", path = "schema/up.graphql" }
+        documents = ["app/**/*.py"]
+        [tool.sdl_bridge.sources.up.outputs]
+        sdl = { path = "schema/up.graphql" }
+        """
+    )
+    consumer_project.write("schema/up.graphql", CONSUMER_SDL)
+    consumer_project.write("app/client.py", f'gql("{op}")\n')
+
+
+def test_assert_operations_valid_passes(consumer_project) -> None:
+    from sdl_bridge.testing import assert_operations_valid
+
+    _consumer_setup(consumer_project, "query Ping { ping }")
+    assert_operations_valid()
+    assert_operations_valid("up", config_dir=consumer_project.root)
+
+
+def test_assert_operations_valid_lists_diagnostics(consumer_project) -> None:
+    from sdl_bridge.testing import assert_operations_valid
+
+    _consumer_setup(consumer_project, "query Bad { nope }")
+    with pytest.raises(AssertionError, match="INVALID_OPERATION"):
+        assert_operations_valid()
+
+
+def test_assert_operations_valid_selects_source(consumer_project) -> None:
+    from sdl_bridge.testing import assert_operations_valid
+
+    _consumer_setup(consumer_project, "query Bad { nope }")
+    with pytest.raises(AssertionError, match="up"):
+        assert_operations_valid("up", config_dir=consumer_project.root)
+
+
+def test_assert_operations_valid_config_dir(consumer_project, tmp_path_factory, monkeypatch) -> None:
+    from sdl_bridge.testing import assert_operations_valid
+
+    _consumer_setup(consumer_project, "query Bad { nope }")
+    monkeypatch.chdir(tmp_path_factory.mktemp("elsewhere"))
+    with pytest.raises(AssertionError, match="INVALID_OPERATION"):
+        assert_operations_valid(config_dir=consumer_project.root)
+
+
+def test_exported_lazily() -> None:
+    from sdl_bridge import assert_operations_valid  # noqa: F401

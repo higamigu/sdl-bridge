@@ -168,3 +168,23 @@ def assert_no_breaking_changes(
             f"Extracted schema has {len(breaking)} breaking change(s) versus {path}:\n"
             f"{details}"
         )
+
+
+def assert_operations_valid(
+    source: str | None = None, *, config_dir: str | Path | None = None
+) -> None:
+    """Assert that every consumer operation is valid against its schema snapshot.
+
+    Uses the consumer config in ``pyproject.toml`` (found from ``config_dir``, or
+    the current directory). Validates one source when ``source`` is given, else
+    all of them. The ``AssertionError`` message is the text-format report.
+    """
+
+    from .consumer.config import load_consumer_config
+    from .consumer.formatters import format_report
+    from .consumer.validate import validate_all
+
+    config = load_consumer_config(config_dir)
+    report = validate_all(config, [source] if source is not None else None)
+    if report.exit_code != 0:
+        raise AssertionError(format_report(report, "text"))

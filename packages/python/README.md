@@ -64,6 +64,7 @@ combined_schema = strawberry.Schema(query=AuthQuery, mutation=ConsoleMutation)
 ```python
 from sdl_bridge.testing import (
     assert_no_breaking_changes,
+    assert_operations_valid,
     assert_schema_matches_snapshot,
     assert_schema_valid,
 )
@@ -72,7 +73,12 @@ def test_schema_contract():
     assert_schema_valid("app.graphql.schema:schema")
     assert_schema_matches_snapshot("app.graphql.schema:schema", "schema.graphql")
     assert_no_breaking_changes("app.graphql.schema:schema", "baseline.graphql")
+    assert_operations_valid()  # consumer: operations vs. committed upstream snapshots
 ```
+
+## Consumer Commands
+
+`sdl-bridge consumer sync | validate | check` validates GraphQL operations in your Python code against another service's schema snapshot and can generate `TypedDict` types. A `sdl-bridge-consumer-check` pre-commit hook is provided. See the "Python Consumer" section of the [repository README](https://github.com/higamigu/sdl-bridge#python-consumer-backend-to-backend).
 
 ## Documentation & Source
 
