@@ -3,11 +3,16 @@ from __future__ import annotations
 import hashlib
 import logging
 import socket
+import subprocess
 import sys
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from sdl_bridge.consumer.config import CommandEndpoint, FileEndpoint, HttpEndpoint
+from sdl_bridge.consumer import sources as sources_module
 from sdl_bridge.consumer.sources import (
     Health,
     Probe,
@@ -99,14 +104,6 @@ def test_unreachable_http_raises(tmp_path):
         fetch_sdl(
             HttpEndpoint(free_url(), {}, None), tmp_path, environ={}, timeout_s=1.0
         )
-
-
-def test_explicit_timeout_wins_over_endpoint_timeout(fake_upstream, tmp_path):
-    fake_upstream.sdl = SDL
-    payload = fetch_sdl(
-        HttpEndpoint(fake_upstream.url, {}, 1), tmp_path, environ={}, timeout_s=5.0
-    )
-    assert payload.hash == SDL_HASH
 
 
 def test_file_source(tmp_path):
@@ -320,3 +317,152 @@ def test_https_to_http_downgrade_drops_credentials():
     )
     cleaned = _strip_on_cross_origin("https://a.test/x", new, ("X-Api-Key",))
     assert cleaned.headers == {"Accept": "a"}
+
+
+class _RecordingOpener:
+    """Stands in for the urllib opener; records the timeout it was called with."""
+
+    def __init__(self, calls: list[float | None]) -> None:
+        self._calls = calls
+
+    def open(self, request, timeout=None):  # noqa: ANN001
+        self._calls.append(timeout)
+        return _FakeResponse()
+
+
+class _FakeResponse:
+    status = 200
+    headers = {"X-SDL-Source-Id": "upstream"}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return b'{"status": "ready"}'
+
+
+@pytest.fixture
+def http_timeouts(monkeypatch) -> list[float | None]:
+    calls: list[float | None] = []
+    monkeypatch.setattr(
+        sources_module.urllib.request,
+        "build_opener",
+        lambda *handlers: _RecordingOpener(calls),
+    )
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("endpoint_timeout_ms", "explicit", "expected"),
+    [
+        (None, None, 10.0),
+        (2500, None, 2.5),
+        (2500, 5.0, 5.0),
+        (None, 0.75, 0.75),
+    ],
+)
+def test_fetch_timeout_precedence(http_timeouts, tmp_path, endpoint_timeout_ms, explicit, expected):
+    endpoint = HttpEndpoint("http://127.0.0.1:1", {}, endpoint_timeout_ms)
+    fetch_sdl(endpoint, tmp_path, environ={}, timeout_s=explicit)
+    assert http_timeouts == [expected]
+
+
+@pytest.mark.parametrize(
+    ("endpoint_timeout_ms", "explicit", "expected"),
+    [
+        (None, None, 1.5),
+        (2500, None, 2.5),
+        (2500, 5.0, 5.0),
+        (None, 0.75, 0.75),
+    ],
+)
+def test_probe_timeout_precedence(http_timeouts, tmp_path, endpoint_timeout_ms, explicit, expected):
+    endpoint = HttpEndpoint("http://127.0.0.1:1", {}, endpoint_timeout_ms)
+    probe_source(endpoint, tmp_path, None, environ={}, timeout_s=explicit)
+    # health + schema requests both use the resolved timeout
+    assert http_timeouts == [expected, expected]
+
+
+@pytest.mark.parametrize(("explicit", "expected"), [(None, 30.0), (4.0, 4.0)])
+def test_command_timeout_precedence(monkeypatch, tmp_path, explicit, expected):
+    seen: list[float | None] = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return subprocess.CompletedProcess(argv, 0, stdout=b"type Query { a: Int }\n", stderr=b"")
+
+    monkeypatch.setattr(sources_module.subprocess, "run", fake_run)
+    fetch_sdl(CommandEndpoint("echo hi", None), tmp_path, environ={}, timeout_s=explicit)
+    assert seen == [expected]
+
+
+def test_command_timeout_raises_connector_error(tmp_path):
+    endpoint = CommandEndpoint(f'{sys.executable} -c "import time; time.sleep(30)"', None)
+    with pytest.raises(ConnectorError, match="timed out after 0.3s"):
+        fetch_sdl(endpoint, tmp_path, environ={}, timeout_s=0.3)
+
+
+@contextmanager
+def _serve(routes):
+    """Serve ``routes``: path -> (status, headers, body)."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):  # noqa: ANN002
+            pass
+
+        def do_GET(self):  # noqa: N802
+            status, headers, body = routes.get(self.path, (404, {}, b"nope"))
+            self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("health_status", [404, 405])
+def test_probe_health_not_v1_is_reachable_without_health(tmp_path, health_status):
+    routes = {
+        "/v1/health": (health_status, {}, b"not a v1 server"),
+        "/v1/schema.graphql": (200, {}, SDL),
+    }
+    with _serve(routes) as url:
+        probe = probe_source(HttpEndpoint(url, {}, None), tmp_path, None, environ={})
+    assert probe == Probe(reachable=True, hash=SDL_HASH, health=None)
+
+
+def test_probe_health_non_json_body_is_not_health(tmp_path):
+    routes = {
+        "/v1/health": (200, {}, b"<html>ok</html>"),
+        "/v1/schema.graphql": (200, {}, SDL),
+    }
+    with _serve(routes) as url:
+        probe = probe_source(HttpEndpoint(url, {}, None), tmp_path, None, environ={})
+    assert probe.reachable and probe.health is None
+
+
+def test_http_response_without_hash_header_uses_computed_hash(tmp_path, caplog):
+    with _serve({"/v1/schema.graphql": (200, {}, SDL)}) as url:
+        with caplog.at_level(logging.WARNING):
+            payload = fetch_sdl(HttpEndpoint(url, {}, None), tmp_path, environ={})
+    assert payload.hash == SDL_HASH and payload.source_id is None
+    assert "X-SDL-Hash" not in caplog.text
+
+
+def test_probe_non_http_source_never_returns_empty_payload(monkeypatch, tmp_path):
+    monkeypatch.setattr(sources_module, "fetch_sdl", lambda *a, **k: None)
+    with pytest.raises(ConnectorError, match="empty response"):
+        probe_source(FileEndpoint("s.graphql"), tmp_path, None, environ={})
