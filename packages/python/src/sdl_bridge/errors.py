@@ -62,3 +62,26 @@ class ExtractionError(SdlBridgeError):
 
 class ConfigError(SdlBridgeError):
     """Invalid project configuration or CLI options."""
+
+
+class LockfileError(SdlBridgeError):
+    """The consumer lockfile is invalid or could not be locked."""
+
+
+class ConnectorError(SdlBridgeError):
+    """Fetching a schema source failed. ``status`` is the HTTP status, if any."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        hint: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, hint=hint, details=details)
+        self.status = status
+
+
+class CodegenError(SdlBridgeError):
+    """Generating or running a code generation step failed."""
