@@ -212,3 +212,111 @@ def test_probe_file_and_command(tmp_path):
     assert missing.reachable is False and missing.error
     cmd = CommandEndpoint(f"{sys.executable} -c \"print('type Query {{ a: Int }}')\"", None)
     assert probe_source(cmd, tmp_path, None, environ={}).reachable is True
+
+
+def _redirect_servers(location_host: str):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen: dict[str, dict[str, str | None]] = {}
+
+    class Target(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            seen["target"] = {
+                "authorization": self.headers.get("Authorization"),
+                "custom": self.headers.get("X-Api-Key"),
+            }
+            body = b"type Query { a: Int }\n"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    target = HTTPServer(("127.0.0.1", 0), Target)
+
+    class Front(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header(
+                "Location", f"http://{location_host}:{target.server_port}/s.graphql"
+            )
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    front = HTTPServer(("127.0.0.1", 0), Front)
+    servers = (target, front)
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    return front, target, seen, servers
+
+
+def test_cross_origin_redirect_drops_configured_headers(tmp_path):
+    front, target, seen, servers = _redirect_servers("localhost")
+    try:
+        endpoint = HttpEndpoint(
+            f"http://127.0.0.1:{front.server_port}/schema.graphql",
+            {"Authorization": "Bearer ${T}", "X-Api-Key": "k"},
+            None,
+        )
+        payload = fetch_sdl(endpoint, tmp_path, environ={"T": "secret"})
+    finally:
+        for server in servers:
+            server.shutdown()
+    assert payload.data == b"type Query { a: Int }\n"
+    assert seen["target"] == {"authorization": None, "custom": None}
+
+
+def test_same_origin_redirect_keeps_headers(tmp_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen: list[str | None] = []
+
+    class One(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/a.graphql":
+                self.send_response(302)
+                self.send_header("Location", "/b.graphql")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            seen.append(self.headers.get("Authorization"))
+            body = b"type Query { a: Int }\n"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), One)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        endpoint = HttpEndpoint(
+            f"http://127.0.0.1:{server.server_port}/a.graphql",
+            {"Authorization": "Bearer ${T}"},
+            None,
+        )
+        fetch_sdl(endpoint, tmp_path, environ={"T": "secret"})
+    finally:
+        server.shutdown()
+    assert seen == ["Bearer secret"]
+
+
+def test_https_to_http_downgrade_drops_credentials():
+    from urllib.request import Request
+
+    from sdl_bridge.consumer.sources import _strip_on_cross_origin
+
+    new = Request(
+        "http://a.test/y", headers={"Authorization": "t", "Cookie": "c", "X-Api-Key": "k", "Accept": "a"}
+    )
+    cleaned = _strip_on_cross_origin("https://a.test/x", new, ("X-Api-Key",))
+    assert cleaned.headers == {"Accept": "a"}

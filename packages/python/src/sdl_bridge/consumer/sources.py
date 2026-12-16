@@ -8,7 +8,7 @@ import shlex
 import subprocess
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -76,13 +76,57 @@ def _resolve(config_dir: Path, relative: str) -> Path:
     return (config_dir / relative).resolve()
 
 
+_ALWAYS_SENSITIVE = ("authorization", "cookie", "proxy-authorization")
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = parts.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return scheme, (parts.hostname or "").lower(), port
+
+
+def _strip_on_cross_origin(
+    old_url: str, request: urllib.request.Request, configured: Sequence[str]
+) -> urllib.request.Request:
+    """Drop credentials and configured headers when a redirect leaves the origin."""
+    if _origin(old_url) == _origin(request.full_url):
+        return request
+    drop = {name.lower() for name in configured} | set(_ALWAYS_SENSITIVE)
+    for store in (request.headers, request.unredirected_hdrs):
+        for name in [key for key in store if key.lower() in drop]:
+            del store[name]
+    return request
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, configured: Sequence[str]) -> None:
+        self._configured = tuple(configured)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        return _strip_on_cross_origin(req.full_url, new, self._configured)
+
+
 def _http_get(
-    url: str, headers: Mapping[str, str], timeout_s: float
+    url: str,
+    headers: Mapping[str, str],
+    timeout_s: float,
+    configured: Sequence[str] = (),
 ) -> tuple[int, Mapping[str, str], bytes]:
-    """GET *url*; returns ``(status, headers, body)`` for any HTTP status."""
+    """GET *url*; returns ``(status, headers, body)`` for any HTTP status.
+
+    *configured* names the endpoint's own headers, which are never forwarded to a
+    different origin on redirect.
+    """
     request = urllib.request.Request(url, headers=dict(headers), method="GET")
+    opener = urllib.request.build_opener(_SafeRedirectHandler(configured))
     try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+        with opener.open(request, timeout=timeout_s) as response:
             return response.status, response.headers, response.read()
     except urllib.error.HTTPError as exc:
         try:
@@ -108,7 +152,9 @@ def _fetch_http(
     headers = {**resolve_headers(endpoint, environ), "Accept": _ACCEPT}
     if if_none_match_hash is not None:
         headers["If-None-Match"] = _etag_for(if_none_match_hash)
-    status, response_headers, body = _http_get(url, headers, timeout_s)
+    status, response_headers, body = _http_get(
+        url, headers, timeout_s, tuple(endpoint.headers)
+    )
     if status == 304:
         return None
     if status != 200:
@@ -188,7 +234,7 @@ def _fetch_health(
 ) -> Health | None:
     url = f"{endpoint.url.rstrip('/')}/v1/health"
     try:
-        status, _, body = _http_get(url, headers, timeout_s)
+        status, _, body = _http_get(url, headers, timeout_s, tuple(endpoint.headers))
         if status != 200:
             return None
         parsed = json.loads(body)
