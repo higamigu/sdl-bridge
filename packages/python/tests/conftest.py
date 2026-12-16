@@ -41,3 +41,29 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Project:
     monkeypatch.chdir(tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
     return Project(tmp_path)
+
+
+class ConsumerProject:
+    """Temporary directory holding a consumer ``pyproject.toml`` and sources."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def write_pyproject(self, contents: str) -> Path:
+        path = self.root / "pyproject.toml"
+        path.write_text(textwrap.dedent(contents), encoding="utf-8")
+        return path
+
+    def write(self, relpath: str, text: str) -> Path:
+        path = self.root / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(text), encoding="utf-8")
+        return path
+
+
+@pytest.fixture
+def consumer_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> ConsumerProject:
+    monkeypatch.chdir(tmp_path)
+    return ConsumerProject(tmp_path)
