@@ -313,6 +313,7 @@ def test_none_scalar_mapping_on_nullable_field_does_not_duplicate_none():
         "scalar Nothing\ntype Query { n: Nothing m: Nothing! }",
         "query Q { n m }",
         scalars={"Nothing": "None"},
+        min_python=sys.version_info[:2],
     ).text
     assert "None | None" not in text
     namespace: dict = {}
@@ -322,14 +323,16 @@ def test_none_scalar_mapping_on_nullable_field_does_not_duplicate_none():
 
 def test_nested_name_collision_is_disambiguated_deterministically():
     sdl = "type B { x: Int }\ntype A { b: B }\ntype Query { a: A a_b: B }"
-    text = gen(sdl, "query Q { a { b { x } } a_b { x } }").text
+    text = gen(sdl, "query Q { a { b { x } } a_b { x } }", min_python=sys.version_info[:2]).text
     assert "QResult_a_b" in text and "QResult_a_b_2" in text
     namespace: dict = {}
     exec(compile(text, "types.py", "exec"), namespace)
     assert namespace["QResult"].__annotations__["a_b"] in ("QResult_a_b_2", "QResult_a_b_2 | None") or (
         "QResult_a_b_2" in str(namespace["QResult"].__annotations__["a_b"])
     )
-    assert text == gen(sdl, "query Q { a { b { x } } a_b { x } }").text
+    assert text == gen(
+        sdl, "query Q { a { b { x } } a_b { x } }", min_python=sys.version_info[:2]
+    ).text
 
 
 def test_introspection_fields_raise_codegen_error_not_key_error():
