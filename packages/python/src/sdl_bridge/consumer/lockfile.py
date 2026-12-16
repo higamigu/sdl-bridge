@@ -90,7 +90,7 @@ def _validate_entry(name: str, value: object, where: str) -> LockEntry:
                 "must have a lowercase SHA-256 hash"
             )
     inputs_hash = value.get("inputsHash")
-    if inputs_hash is not None and not _is_sha256(inputs_hash):
+    if "inputsHash" in value and not _is_sha256(inputs_hash):
         raise LockfileError(f"{prefix}.inputsHash must be a lowercase SHA-256")
     return LockEntry(
         value["sdlHash"],
@@ -105,7 +105,7 @@ def read_lockfile(path: Path) -> dict[str, LockEntry]:
     """Read and validate a lockfile. A missing file yields ``{}``."""
     path = Path(path)
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_bytes().decode("utf-8", errors="replace")
     except FileNotFoundError:
         return {}
     try:

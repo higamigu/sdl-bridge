@@ -100,6 +100,8 @@ def test_update_omits_absent_inputs_hash(tmp_path: Path) -> None:
         '{"lockfileVersion": 2, "sources": {}}',
         '{"lockfileVersion": 1, "sources": {"x": {"sdlHash": "nothex"}}}',
         "not json",
+        '{"lockfileVersion": 1, "sources": {"x": {"sdlHash": "%s", "sdlPath": "a.graphql", '
+        '"updatedAt": "2026-01-01T00:00:00Z", "artifacts": {}, "inputsHash": null}}}' % ("a" * 64),
         '{"lockfileVersion": 1, "sources": {"x": {"sdlHash": "%s", "sdlPath": "C:\\\\abs", '
         '"updatedAt": "t", "artifacts": {}}}}' % ("a" * 64),
     ],
@@ -107,6 +109,13 @@ def test_update_omits_absent_inputs_hash(tmp_path: Path) -> None:
 def test_invalid_lockfiles_raise(tmp_path: Path, payload: str) -> None:
     path = tmp_path / "l.json"
     path.write_text(payload)
+    with pytest.raises(LockfileError):
+        read_lockfile(path)
+
+
+def test_non_utf8_lockfile_raises_lockfile_error(tmp_path: Path) -> None:
+    path = tmp_path / "l.json"
+    path.write_bytes(b'{"lockfileVersion": 1, "sources": {}}\xff\xfe')
     with pytest.raises(LockfileError):
         read_lockfile(path)
 
