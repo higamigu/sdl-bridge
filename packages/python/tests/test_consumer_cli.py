@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import click
+import pytest
 from click.testing import CliRunner
 
 from sdl_bridge.cli import cli
@@ -107,26 +109,26 @@ def test_check_offline_conflicts_with_stale_policy(consumer_project):
     _setup(consumer_project)
     _snapshot(consumer_project)
     result = invoke("check", "--offline", "--stale-policy", "strict")
-    assert result.exit_code == 5 and "--offline" in result.stderr
+    assert result.exit_code == 5 and "--offline" in result.stdout
 
 
 def test_unknown_source_exits_5(consumer_project):
     _setup(consumer_project)
     _snapshot(consumer_project)
     result = invoke("validate", "--source", "missing")
-    assert result.exit_code == 5 and "missing" in result.stderr
+    assert result.exit_code == 5 and "missing" in result.stdout
 
 
 def test_no_config_exits_5(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     result = invoke("validate")
-    assert result.exit_code == 5 and "pyproject.toml" in result.stderr
+    assert result.exit_code == 5 and "pyproject.toml" in result.stdout
 
 
 def test_no_sources_exits_5(consumer_project):
     consumer_project.write_pyproject("[project]\nname = 'x'\n")
     result = invoke("validate")
-    assert result.exit_code == 5 and "No consumer sources" in result.stderr
+    assert result.exit_code == 5 and "No consumer sources" in result.stdout
 
 
 def test_sync_prints_codegen_warnings(consumer_project, fake_upstream):
@@ -192,3 +194,90 @@ def test_usage_errors_exit_5_not_2(consumer_project):
 
 def test_producer_usage_errors_unchanged():
     assert CliRunner().invoke(cli, ["check", "--no-such-flag"]).exit_code == 2
+
+
+def test_text_format_failure_report_goes_to_stdout_not_stderr(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for command in ("validate", "check"):
+        result = invoke(command)
+        assert result.exit_code == 5
+        assert "CONFIG_ERROR" in result.stdout and "pyproject.toml" in result.stdout
+        assert result.stderr == ""
+
+
+def test_sync_config_error_still_goes_to_stderr(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # JS sync logs errors through its stderr logger
+    result = invoke("sync")
+    assert result.exit_code == 5
+    assert "pyproject.toml" in result.stderr and result.stdout == ""
+
+
+@pytest.mark.parametrize("command", ["sync", "validate", "check"])
+def test_click_exceptions_are_not_turned_into_runtime_errors(
+    consumer_project, monkeypatch, command
+):
+    from sdl_bridge.consumer import cli as consumer_cli
+
+    def boom():
+        raise click.ClickException("boom from click")
+
+    monkeypatch.setattr(consumer_cli, "load_consumer_config", boom)
+    result = invoke(command)
+    assert result.exit_code == 1
+    assert "boom from click" in result.output
+    assert "RUNTIME_ERROR" not in result.output
+
+
+@pytest.mark.parametrize("command", ["validate", "check"])
+def test_unexpected_failure_is_runtime_error_report(consumer_project, monkeypatch, command):
+    from sdl_bridge.consumer import cli as consumer_cli
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("kaboom")
+
+    _setup(consumer_project)
+    monkeypatch.setattr(consumer_cli, "validate_all", boom)
+    monkeypatch.setattr(consumer_cli, "run_check", boom)
+    result = invoke(command, "--format", "json")
+    assert result.exit_code == 5
+    [diag] = json.loads(result.stdout)["diagnostics"]
+    assert diag["code"] == "RUNTIME_ERROR" and diag["message"] == "kaboom"
+
+
+def test_sync_runtime_error_goes_to_stderr(consumer_project, monkeypatch):
+    from sdl_bridge.consumer import cli as consumer_cli
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("kaboom")
+
+    _setup(consumer_project)
+    monkeypatch.setattr(consumer_cli, "sync_sources", boom)
+    result = invoke("sync")
+    assert result.exit_code == 5
+    assert "RUNTIME_ERROR: kaboom" in result.stderr
+
+
+def test_sync_failure_leaves_lockfile_unchanged(consumer_project, fake_upstream):
+    _setup(consumer_project, fake_upstream)
+    assert invoke("sync").exit_code == 0
+    lockfile = consumer_project.root / ".sdl-bridge.lock.json"
+    before = lockfile.read_bytes()
+    fake_upstream.schema_status = 503
+    result = invoke("sync", "--force")
+    assert result.exit_code == 1 and "up: failed" in result.stdout
+    assert lockfile.read_bytes() == before
+
+
+def test_check_offline_with_stale_policy_off_is_accepted(consumer_project):
+    _setup(consumer_project)
+    _snapshot(consumer_project)
+    result = invoke("check", "--offline", "--stale-policy", "off", "--no-tamper-check")
+    assert result.exit_code == 0
+
+
+def test_bare_consumer_prints_help_and_exits_1_like_js():
+    # commander: no subcommand -> help on stderr, exit code 1 (on every click version)
+    result = CliRunner().invoke(cli, ["consumer"])
+    assert result.exit_code == 1
+    assert "Usage:" in result.output and "sync" in result.output
+    assert result.stdout == ""

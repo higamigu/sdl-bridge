@@ -29,13 +29,13 @@ def _die(message: str) -> NoReturn:
 
 
 def _fail(message: str, code: str, kwargs: dict[str, Any]) -> NoReturn:
-    """Exit 5; with ``--format json|github`` also write a failure report to stdout (as JS)."""
+    """Exit 5; commands with ``--format`` write the failure report to stdout (as JS)."""
     fmt = kwargs.get("fmt")
-    if fmt in ("json", "github"):
+    if fmt is not None:
         report = build_report({}, [Diagnostic(code, "error", message)])
         click.echo(format_report(report, fmt), nl=False)
         raise SystemExit(report.exit_code)
-    _die(message)
+    _die(f"sdl-bridge: RUNTIME_ERROR: {message}" if code == "RUNTIME_ERROR" else message)
 
 
 def _guarded(func: F) -> F:
@@ -49,10 +49,10 @@ def _guarded(func: F) -> F:
             _fail(str(exc), "CONFIG_ERROR", kwargs)
         except LockfileError as exc:
             _fail(str(exc), "LOCKFILE_INVALID", kwargs)
-        except (click.exceptions.Exit, click.Abort, SystemExit):
+        except (click.ClickException, click.exceptions.Exit, click.Abort, SystemExit):
             raise
         except Exception as exc:  # noqa: BLE001
-            _fail(f"sdl-bridge: RUNTIME_ERROR: {exc}", "RUNTIME_ERROR", kwargs)
+            _fail(str(exc), "RUNTIME_ERROR", kwargs)
 
     return wrapper  # type: ignore[return-value]
 
@@ -89,9 +89,15 @@ class _ConsumerGroup(click.Group):
             raise _usage_to_config_error(exc) from exc
 
 
-@click.group(cls=_ConsumerGroup)
-def consumer() -> None:
+@click.group(cls=_ConsumerGroup, invoke_without_command=True, no_args_is_help=False)
+@click.pass_context
+def consumer(ctx: click.Context) -> None:
     """Sync, validate and guard GraphQL operations against upstream schemas."""
+
+    if ctx.invoked_subcommand is None:
+        # JS (commander) prints help to stderr and exits 1 when no subcommand is given.
+        click.echo(ctx.get_help(), err=True)
+        raise SystemExit(1)
 
 
 @consumer.command()
