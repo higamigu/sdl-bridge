@@ -298,3 +298,40 @@ def test_sync_snapshot_outside_project_uses_relative_lockfile_path(
     assert run_check(config, stale_policy="off").exit_code == 0
     [again] = sync_sources(config, environ={})
     assert again.status == "unchanged"
+
+
+def test_unexpected_error_in_one_source_does_not_stop_the_next(
+    consumer_project, fake_upstream, monkeypatch
+):
+    import http.client
+
+    from sdl_bridge.consumer import sync as sync_module
+
+    fake_upstream.sdl = SDL
+    consumer_project.write_pyproject(
+        f"""
+        [tool.sdl_bridge.sources.first]
+        source = {{ type = "http", url = "{fake_upstream.url}" }}
+        documents = ["app/**/*.py"]
+        [tool.sdl_bridge.sources.first.outputs]
+        sdl = {{ path = "schema/first.graphql" }}
+        [tool.sdl_bridge.sources.second]
+        source = {{ type = "http", url = "{fake_upstream.url}" }}
+        documents = ["app/**/*.py"]
+        [tool.sdl_bridge.sources.second.outputs]
+        sdl = {{ path = "schema/second.graphql" }}
+        """
+    )
+    consumer_project.write("app/client.py", 'gql("query Ping { ping }")\n')
+    config = load_consumer_config()
+    original = sync_module._fetch
+
+    def flaky(cfg, source, *args, **kwargs):
+        if source.name == "first":
+            raise http.client.IncompleteRead(b"par", 10)
+        return original(cfg, source, *args, **kwargs)
+
+    monkeypatch.setattr(sync_module, "_fetch", flaky)
+    outcomes = sync_sources(config, environ={})
+    assert [(o.source, o.status) for o in outcomes] == [("first", "failed"), ("second", "updated")]
+    assert "IncompleteRead" in outcomes[0].message

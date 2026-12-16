@@ -306,3 +306,35 @@ def test_union_module_executes_on_310_split_form():
     assert set(namespace["QResult_search_Book"].__annotations__) == {"__typename", "title"}
     assert namespace["QResult_search_Book"].__optional_keys__ == {"title"}
     assert namespace["QResult_search_Author"].__required_keys__ == {"__typename", "name"}
+
+
+def test_none_scalar_mapping_on_nullable_field_does_not_duplicate_none():
+    text = gen(
+        "scalar Nothing\ntype Query { n: Nothing m: Nothing! }",
+        "query Q { n m }",
+        scalars={"Nothing": "None"},
+    ).text
+    assert "None | None" not in text
+    namespace: dict = {}
+    exec(compile(text, "types.py", "exec"), namespace)
+    assert set(namespace["QResult"].__annotations__) == {"n", "m"}
+
+
+def test_nested_name_collision_is_disambiguated_deterministically():
+    sdl = "type B { x: Int }\ntype A { b: B }\ntype Query { a: A a_b: B }"
+    text = gen(sdl, "query Q { a { b { x } } a_b { x } }").text
+    assert "QResult_a_b" in text and "QResult_a_b_2" in text
+    namespace: dict = {}
+    exec(compile(text, "types.py", "exec"), namespace)
+    assert namespace["QResult"].__annotations__["a_b"] in ("QResult_a_b_2", "QResult_a_b_2 | None") or (
+        "QResult_a_b_2" in str(namespace["QResult"].__annotations__["a_b"])
+    )
+    assert text == gen(sdl, "query Q { a { b { x } } a_b { x } }").text
+
+
+def test_introspection_fields_raise_codegen_error_not_key_error():
+    sdl = "type Query { ping: Int }"
+    with pytest.raises(CodegenError, match="__schema"):
+        gen(sdl, "query Q { __schema { queryType { name } } }")
+    with pytest.raises(CodegenError, match="__type"):
+        gen(sdl, 'query Q { __type(name: "Query") { name } }')

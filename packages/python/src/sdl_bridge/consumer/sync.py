@@ -317,4 +317,8 @@ def sync_sources(
             raise
         except (SdlBridgeError, OSError) as exc:
             outcomes.append(SyncOutcome(source.name, "failed", str(exc)))
+        except Exception as exc:  # noqa: BLE001 - isolate unexpected failures per source
+            outcomes.append(
+                SyncOutcome(source.name, "failed", f"{type(exc).__name__}: {exc}")
+            )
     return outcomes

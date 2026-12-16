@@ -253,7 +253,7 @@ class _Generator:
         if isinstance(type_, GraphQLNonNull):
             return self._input_inner(type_.of_type)
         text, generated = self._input_inner(type_)
-        return f"{text} | None", generated
+        return _nullable(text), generated
 
     def _input_inner(self, type_: Any) -> tuple[str, bool]:
         if isinstance(type_, GraphQLList):
@@ -272,7 +272,7 @@ class _Generator:
         if isinstance(type_, GraphQLNonNull):
             return self._output_inner(type_.of_type, resolve_object)
         text, generated = self._output_inner(type_, resolve_object)
-        return f"{text} | None", generated
+        return _nullable(text), generated
 
     def _output_inner(self, type_: Any, resolve_object: Any) -> tuple[str, bool]:
         if isinstance(type_, GraphQLList):
@@ -407,7 +407,12 @@ class _Generator:
                 self._uses_literal = True
                 fields.append((key, f'Literal["{parent.name}"]', False, optional))
                 continue
-            field = parent.fields[field_name]
+            field = parent.fields.get(field_name)
+            if field is None:
+                raise CodegenError(
+                    f"Cannot generate types for field {field_name!r} selected on "
+                    f"{parent.name} in {name}: introspection fields are not supported"
+                )
             children = [n.selection_set for n in nodes if n.selection_set is not None]
 
             def resolve(
@@ -417,6 +422,11 @@ class _Generator:
                 children: Any = children,
             ) -> str:
                 child_name = f"{name}_{key}" + (f"_{suffix}" if suffix else "")
+                # `a_b` and `a { b }` map to the same name: number the later one.
+                base, counter = child_name, 2
+                while child_name in self.names:
+                    child_name = f"{base}_{counter}"
+                    counter += 1
                 self._claim(child_name, f"nested result of {name}")
                 blocks.extend(self._object(child_name, obj, children))
                 return child_name
@@ -425,6 +435,21 @@ class _Generator:
             fields.append((key, text, generated, optional))
         blocks[0:1] = self._typed_dict(name, fields)
         return blocks
+
+
+def _nullable(text: str) -> str:
+    """Append ``| None`` unless the top-level union already contains ``None``."""
+    depth, start, parts = 0, 0, []
+    for i, ch in enumerate(text):
+        if ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+        elif ch == "|" and depth == 0:
+            parts.append(text[start:i].strip())
+            start = i + 1
+    parts.append(text[start:].strip())
+    return text if "None" in parts else f"{text} | None"
 
 
 def _is_conditional(selection: Any) -> bool:
