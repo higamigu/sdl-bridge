@@ -183,3 +183,89 @@ def test_unset_header_variable_is_config_error(consumer_project, fake_upstream):
     assert report.exit_code == 5
     assert ("CONFIG_ERROR", "error") in codes(report)
     assert "TOKEN" in [d for d in report.diagnostics if d.code == "CONFIG_ERROR"][0].message
+
+
+def test_unrelated_python_edit_keeps_artifacts_check_green(synced_project):
+    synced_project.client.write_text(
+        '# an unrelated comment\ngql("query Ping { ping }")\n', encoding="utf-8"
+    )
+    report = run_check(synced_project.config, stale_policy="off", artifacts=True)
+    assert report.exit_code == 0 and report.diagnostics == []
+
+
+@pytest.fixture
+def sdl_only_project(consumer_project, fake_upstream):
+    fake_upstream.sdl = SDL
+    consumer_project.write_pyproject(
+        f"""
+        [tool.sdl_bridge.sources.up]
+        source = {{ type = "http", url = "{fake_upstream.url}" }}
+        documents = ["app/**/*.py"]
+        [tool.sdl_bridge.sources.up.outputs]
+        sdl = {{ path = "schema/up.graphql" }}
+        """
+    )
+    consumer_project.write("app/client.py", 'gql("query Ping { ping }")\n')
+    return consumer_project
+
+
+def test_sdl_only_source_with_lock_entry_has_no_stale_artifact(sdl_only_project):
+    config = load_consumer_config()
+    sync_sources(config, environ={})
+    report = run_check(config, stale_policy="off", artifacts=True)
+    assert report.exit_code == 0 and report.diagnostics == []
+
+
+def test_sdl_only_source_without_lock_entry_has_no_stale_artifact(sdl_only_project):
+    config = load_consumer_config()
+    sync_sources(config, environ={})
+    config.lockfile.unlink()
+    report = run_check(config, stale_policy="off", artifacts=True)
+    assert "STALE_ARTIFACT" not in {d.code for d in report.diagnostics}
+
+
+def test_validation_errors_skip_artifact_check(synced_project):
+    synced_project.client.write_text('gql("query Bad { nope }")\n', encoding="utf-8")
+    synced_project.config.lockfile.unlink()
+    report = run_check(synced_project.config, stale_policy="off", artifacts=True)
+    assert report.exit_code == 1
+    assert {d.code for d in report.diagnostics} == {"INVALID_OPERATION"}
+
+
+def test_edited_generated_file_is_stale_artifact(synced_project):
+    synced_project.types.write_text("# edited\n", encoding="utf-8")
+    report = run_check(
+        synced_project.config, stale_policy="off", artifacts=True, tamper_check=False
+    )
+    [diag] = report.diagnostics
+    assert diag.code == "STALE_ARTIFACT" and diag.file == "src/gen/up_types.py"
+    assert diag.message.startswith("Generated artifact is stale: src/gen/up_types.py (")
+    assert "does not match generated content" in diag.message
+
+
+def test_lockfile_artifact_hash_mismatch_is_stale_artifact(synced_project):
+    import json
+
+    lock = json.loads(synced_project.config.lockfile.read_text(encoding="utf-8"))
+    lock["sources"]["up"]["artifacts"]["src/gen/up_types.py"] = "0" * 64
+    synced_project.config.lockfile.write_text(json.dumps(lock), encoding="utf-8")
+    report = run_check(
+        synced_project.config, stale_policy="off", artifacts=True, tamper_check=False
+    )
+    [diag] = report.diagnostics
+    assert diag.code == "STALE_ARTIFACT"
+    assert "lockfile" in diag.message and "does not match generated content" in diag.message
+
+
+def test_artifact_codegen_failure_is_runtime_error(synced_project, monkeypatch):
+    from sdl_bridge.consumer import guard
+    from sdl_bridge.errors import CodegenError
+
+    def boom(*args, **kwargs):
+        raise CodegenError("boom")
+
+    monkeypatch.setattr(guard, "render_artifacts", boom)
+    report = run_check(synced_project.config, stale_policy="off", artifacts=True)
+    [diag] = report.diagnostics
+    assert diag.code == "RUNTIME_ERROR"
+    assert diag.message.startswith('Failed to generate codegen artifacts for source "up"')

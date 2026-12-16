@@ -41,7 +41,9 @@ or ecosystem forces it, and this document says so.
 4. Optional built-in codegen producing a plain-Python types module per source.
 5. Optional `custom` command hook, mirroring JS `outputs.custom`.
 6. `.sdl-bridge.lock.json` in the JS lockfile v1 format, with tamper checks and
-   `inputsHash`-based staleness of generated artifacts.
+   staleness checks of generated artifacts (regenerated output compared with
+   disk and lockfile hashes, as in JS; `inputsHash` only drives sync's
+   short-circuit).
 7. A pytest helper for validating operations from a test.
 
 ## Non-goals (first version)

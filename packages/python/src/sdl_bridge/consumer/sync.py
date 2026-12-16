@@ -41,6 +41,13 @@ class SyncOutcome:
     source: str
     status: Literal["updated", "unchanged", "failed"]
     message: str
+    warnings: tuple[Diagnostic, ...] = ()
+
+
+@dataclass(frozen=True)
+class RenderResult:
+    files: dict[Path, bytes]
+    diagnostics: list[Diagnostic]
 
 
 def _discover(config: ConsumerConfig, source: SourceConfig) -> list[Path]:
@@ -93,10 +100,10 @@ def _format_error(diagnostic: Diagnostic) -> str:
 
 def render_artifacts(
     config: ConsumerConfig, source: SourceConfig, sdl: bytes
-) -> dict[Path, bytes]:
-    """Generate codegen output in memory (``{}`` when codegen is not configured)."""
+) -> RenderResult:
+    """Generate codegen output in memory (no files when codegen is not configured)."""
     if source.codegen is None:
-        return {}
+        return RenderResult({}, [])
     try:
         schema = build_schema(sdl.decode("utf-8"))
     except (GraphQLError, UnicodeDecodeError) as exc:
@@ -133,7 +140,10 @@ def render_artifacts(
         scalars=source.codegen.scalars,
         min_python=config.min_python,
     )
-    return {config.config_dir / source.codegen.path: result.text.encode("utf-8")}
+    return RenderResult(
+        {config.config_dir / source.codegen.path: result.text.encode("utf-8")},
+        list(result.diagnostics),
+    )
 
 
 def _timestamp() -> str:
@@ -252,7 +262,8 @@ def _sync_source(
     write_atomic(snapshot, payload.data)
     tracked: list[Path] = [snapshot] if source.sdl is not None else []
 
-    for path, data in render_artifacts(config, source, payload.data).items():
+    rendered = render_artifacts(config, source, payload.data)
+    for path, data in rendered.files.items():
         write_atomic(path, data)
         tracked.append(path)
 
@@ -282,7 +293,10 @@ def _sync_source(
         ),
     )
     return SyncOutcome(
-        source.name, "updated", f"schema {payload.hash[:12]} written to {snapshot_shown}"
+        source.name,
+        "updated",
+        f"schema {payload.hash[:12]} written to {snapshot_shown}",
+        tuple(rendered.diagnostics),
     )
 
 

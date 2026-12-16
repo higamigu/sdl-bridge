@@ -800,7 +800,7 @@ Behavior:
 - Validation: `validate_source` per source.
 - Tamper (when enabled): every path in the lock entry's `artifacts` → missing → `MISSING_ARTIFACT`; `hash_artifact` differs → `TAMPERED_ARTIFACT`. No lock entry → nothing to tamper-check.
 - Stale: policy = CLI override, else source's, else config's. `off` skips. Others call `probe_source(select_endpoint(ci), ...)` and translate exactly as JS `staleDiagnostic` in `packages/js/packages/core/src/guard.ts` (severities per policy, health handling, "no lockfile entry" case), with hint `Run: sdl-bridge consumer sync --source <name>`. An unset header variable while probing → `CONFIG_ERROR` diagnostic for that source.
-- `artifacts=True`: `render_artifacts` from the local snapshot; if `compute_inputs_hash` differs from the lock entry's or any rendered file differs from disk (artifact hash) → `STALE_ARTIFACT`.
+- `artifacts=True` (JS parity, `artifactFreshnessDiagnostics`): skipped when the source already has an error diagnostic from validation; returns nothing when the source has no `codegen` or the snapshot is missing; no inputs-hash comparison. `render_artifacts` from the local snapshot (failure → one `RUNTIME_ERROR`); per generated file, `STALE_ARTIFACT` listing the reasons: missing on disk, disk hash != generated hash, no lockfile entry for the path, or locked hash != generated hash.
 
 - [ ] **Step 1: Write the failing tests**
 

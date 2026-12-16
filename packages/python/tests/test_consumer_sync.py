@@ -144,7 +144,7 @@ def test_render_artifacts_empty_without_codegen(consumer_project, fake_upstream)
     config = setup(
         consumer_project, fake_upstream, outputs='sdl = { path = "schema/up.graphql" }'
     )
-    assert render_artifacts(config, config.sources["up"], SDL) == {}
+    assert render_artifacts(config, config.sources["up"], SDL).files == {}
 
 
 def test_custom_command_runs_and_outputs_tracked(consumer_project, fake_upstream):

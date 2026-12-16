@@ -127,3 +127,21 @@ def test_no_sources_exits_5(consumer_project):
     consumer_project.write_pyproject("[project]\nname = 'x'\n")
     result = invoke("validate")
     assert result.exit_code == 5 and "No consumer sources" in result.stderr
+
+
+def test_sync_prints_codegen_warnings(consumer_project, fake_upstream):
+    fake_upstream.sdl = b"scalar Money\ntype Query {\n  price: Money\n}\n"
+    consumer_project.write_pyproject(
+        f"""
+        [tool.sdl_bridge.sources.up]
+        source = {{ type = "http", url = "{fake_upstream.url}" }}
+        documents = ["app/**/*.py"]
+        [tool.sdl_bridge.sources.up.outputs]
+        sdl = {{ path = "schema/up.graphql" }}
+        codegen = {{ path = "src/gen/up_types.py" }}
+        """
+    )
+    consumer_project.write("app/client.py", 'gql("query Price { price }")\n')
+    result = invoke("sync")
+    assert result.exit_code == 0
+    assert "up: warning: Custom scalars generated as Any: Money" in result.output

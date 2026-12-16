@@ -5,14 +5,13 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping, Sequence
 
-from ..errors import CodegenError, ConfigError, LockfileError
+from ..errors import ConfigError, LockfileError
 from .config import ConsumerConfig, SourceConfig, StalePolicy
 from .diagnostics import Diagnostic, Report, SourceReport, build_report, display_path
-from .documents import discover_documents
 from .lockfile import LockEntry, hash_artifact, read_lockfile
 from .sources import Probe, probe_source
-from .sync import compute_inputs_hash, render_artifacts
-from .validate import generated_paths, validate_source
+from .sync import render_artifacts
+from .validate import validate_source
 
 
 def _sync_hint(name: str) -> str:
@@ -58,53 +57,58 @@ def _tamper_diagnostics(
 def _artifact_diagnostics(
     config: ConsumerConfig, source: SourceConfig, entry: LockEntry | None
 ) -> list[Diagnostic]:
+    """Mirror of the JS ``artifactFreshnessDiagnostics``: compare generated output
+    with the working tree and the lockfile (no inputs-hash comparison)."""
     name = source.name
-    if entry is None:
+    if source.codegen is None:
+        return []
+    try:
+        sdl = source.snapshot_path(config.config_dir).read_bytes()
+    except OSError:
+        return []  # SDL_MISSING is already reported by validation
+    try:
+        rendered = render_artifacts(config, source, sdl).files
+    except Exception as exc:  # noqa: BLE001 - mirrors JS: generation failure is one diagnostic
         return [
             Diagnostic(
-                "STALE_ARTIFACT",
+                "RUNTIME_ERROR",
                 "error",
-                f"Source {name} has no lockfile entry; run sync.",
+                f'Failed to generate codegen artifacts for source "{name}": {exc}',
                 source=name,
                 hint=_sync_hint(name),
             )
         ]
-    snapshot = source.snapshot_path(config.config_dir)
-    try:
-        sdl = snapshot.read_bytes()
-    except OSError:
-        return []  # SDL_MISSING is already reported by validation
-    try:
-        rendered = render_artifacts(config, source, sdl)
-    except CodegenError:
-        return []  # invalid documents are already reported by validation
     out: list[Diagnostic] = []
-    documents = discover_documents(
-        config.config_dir, source.documents, generated_paths(config, source)
-    )
-    inputs_hash = compute_inputs_hash(config, source, entry.sdl_hash, documents)
-    if entry.inputs_hash is not None and inputs_hash != entry.inputs_hash:
-        out.append(
-            Diagnostic(
-                "STALE_ARTIFACT",
-                "error",
-                f"Inputs of source {name} changed since the last sync.",
-                source=name,
-                hint=_sync_hint(name),
-            )
-        )
     for path, data in rendered.items():
         shown = display_path(config.config_dir, path)
+        generated = hash_artifact(data)
+        reasons: list[str] = []
         try:
-            on_disk = path.read_bytes()
-        except OSError:
+            on_disk: bytes | None = path.read_bytes()
+        except FileNotFoundError:
             on_disk = None
-        if on_disk is None or hash_artifact(on_disk) != hash_artifact(data):
+        if on_disk is None:
+            reasons.append("the file is missing")
+        else:
+            disk_hash = hash_artifact(on_disk)
+            if disk_hash != generated:
+                reasons.append(
+                    f"disk content {disk_hash[:12]} does not match "
+                    f"generated content {generated[:12]}"
+                )
+        locked = entry.artifacts.get(shown) if entry is not None else None
+        if locked is None:
+            reasons.append("the lockfile has no entry for it")
+        elif locked != generated:
+            reasons.append(
+                f"lockfile {locked[:12]} does not match generated content {generated[:12]}"
+            )
+        if reasons:
             out.append(
                 Diagnostic(
                     "STALE_ARTIFACT",
                     "error",
-                    f"Generated file {shown} is out of date.",
+                    f"Generated artifact is stale: {shown} ({'; '.join(reasons)}).",
                     source=name,
                     file=shown,
                     hint=_sync_hint(name),
@@ -275,11 +279,12 @@ def run_check(
     for source in selected:
         report = reports[source.name]
         entry = lock.get(source.name)
+        validation_has_errors = any(d.severity == "error" for d in report.diagnostics)
         policy = stale_policy or source.stale_policy or config.stale_policy
         try:
             if tamper:
                 report.diagnostics.extend(_tamper_diagnostics(config, source.name, entry))
-            if artifacts:
+            if artifacts and not validation_has_errors:
                 report.diagnostics.extend(_artifact_diagnostics(config, source, entry))
             if policy != "off":
                 report.diagnostics.extend(

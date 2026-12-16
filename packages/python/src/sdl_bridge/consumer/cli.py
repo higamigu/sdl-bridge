@@ -76,6 +76,9 @@ def sync(sources: tuple[str, ...], ci: bool, force: bool) -> None:
         if outcome.message:
             line += f": {outcome.message}"
         click.echo(line)
+        for warning in outcome.warnings:
+            where = f" ({warning.file})" if warning.file else ""
+            click.echo(f"{outcome.source}: warning: {warning.message}{where}")
         failed = failed or outcome.status == "failed"
     raise SystemExit(1 if failed else 0)
 
