@@ -13,13 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Union
 
-from ..config import find_pyproject
+from ..config import _read_toml, find_pyproject
 from ..errors import ConfigError
-
-try:  # Python 3.11+
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.10
-    import tomli as tomllib  # type: ignore[no-redef]
 
 StalePolicy = Literal["off", "warn", "if-reachable", "strict"]
 RulePolicy = Literal["off", "warn", "error"]
@@ -396,13 +391,7 @@ def load_consumer_config(start: str | Path | None = None) -> ConsumerConfig:
     path = find_pyproject(start)
     if path is None:
         raise ConfigError("No pyproject.toml found; consumer sources are configured there.")
-    try:
-        with path.open("rb") as handle:
-            document = tomllib.load(handle)
-    except tomllib.TOMLDecodeError as exc:
-        raise ConfigError(f"Invalid TOML in {path}: {exc}") from exc
-    except OSError as exc:
-        raise ConfigError(f"Could not read {path}: {exc}") from exc
+    document = _read_toml(path)
 
     table = document.get("tool", {}).get("sdl_bridge", {})
     if not isinstance(table, dict):

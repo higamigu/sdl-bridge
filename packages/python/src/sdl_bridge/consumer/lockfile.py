@@ -54,10 +54,25 @@ def _is_posix_relative(value: object) -> bool:
     )
 
 
+_FRACTION = re.compile(r"\.(\d+)")
+_COMPACT_OFFSET = re.compile(r"([+-])(\d{2})(\d{2})$")
+
+
+def _normalize_iso(value: str) -> str:
+    """Reshape an ISO-8601 timestamp into what 3.10's ``fromisoformat`` accepts.
+
+    3.10 rejects ``Z``, fractions that are not 3 or 6 digits wide and ``+HHMM``
+    offsets; 3.11+ accepts them all, so normalizing keeps both in agreement.
+    """
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    text = _FRACTION.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), text, count=1)
+    return _COMPACT_OFFSET.sub(r"\1\2:\3", text) if "T" in text else text
+
+
 def _is_iso_date(value: object) -> bool:
     if not isinstance(value, str):
         return False
-    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    text = _normalize_iso(value)
     try:
         datetime.fromisoformat(text)
     except ValueError:
@@ -101,6 +116,10 @@ def _validate_entry(name: str, value: object, where: str) -> LockEntry:
     )
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not valid JSON")
+
+
 def read_lockfile(path: Path) -> dict[str, LockEntry]:
     """Read and validate a lockfile. A missing file yields ``{}``."""
     path = Path(path)
@@ -109,7 +128,7 @@ def read_lockfile(path: Path) -> dict[str, LockEntry]:
     except FileNotFoundError:
         return {}
     try:
-        data: Any = json.loads(raw)
+        data: Any = json.loads(raw, parse_constant=_reject_constant)
     except ValueError as exc:
         raise LockfileError(f"Invalid lockfile {path}: not valid JSON") from exc
     if not isinstance(data, dict):
@@ -158,6 +177,9 @@ def _reclaim_stale(lock: Path, stale_s: float) -> bool:
         return True
     except FileNotFoundError:
         return True
+    except OSError:
+        # Could not stat/remove it (e.g. permissions): keep waiting until timeout.
+        return False
 
 
 def _release(lock: Path, token: str) -> None:
@@ -226,4 +248,4 @@ def update_source(path: Path, name: str, entry: LockEntry) -> None:
             "lockfileVersion": LOCKFILE_VERSION,
             "sources": {n: _entry_to_json(e) for n, e in entries.items()},
         }
-        write_atomic(path, json.dumps(data, indent=2) + "\n")
+        write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")

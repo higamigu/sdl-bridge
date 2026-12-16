@@ -77,7 +77,7 @@ def _format_json(report: Report) -> str:
         "sources": {name: s.to_json() for name, s in report.sources.items()},
         "diagnostics": [d.to_json() for d in report.diagnostics],
     }
-    return json.dumps(payload, indent=2) + "\n"
+    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
 def _escape_data(value: str) -> str:

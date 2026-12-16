@@ -100,7 +100,28 @@ def test_build_report_merges_extra_and_recomputes_ok():
     b = SourceReport("b", False, 1, [warn])
     report = build_report({"a": a, "b": b}, [extra])
     assert report.diagnostics == [extra, err, warn]
-    assert (a.ok, b.ok) == (False, True)
+    assert (report.sources["a"].ok, report.sources["b"].ok) == (False, True)
     assert report.exit_code == 5 and report.ok is False
     only_warn = build_report({"b": b})
     assert only_warn.ok is True and only_warn.exit_code == 0
+
+
+def test_build_report_does_not_mutate_inputs():
+    failing = SourceReport("up", True, 1, [Diagnostic("INVALID_OPERATION", "error", "m", source="up")])
+    sources = {"up": failing}
+    report = build_report(sources)
+    assert report.sources["up"].ok is False
+    assert failing.ok is True
+    assert report.sources["up"] is not failing
+    assert sources == {"up": failing} and sources["up"].ok is True
+    report.sources["up"].diagnostics.clear()
+    assert len(failing.diagnostics) == 1
+
+
+def test_json_and_text_keep_non_ascii_raw():
+    d = Diagnostic("SYNTAX_ERROR", "error", "Grüße", source="up", file="app/日本.py", line=1, column=1)
+    report = build_report({"up": SourceReport("up", False, 1, [d])})
+    out = format_report(report, "json")
+    assert "app/日本.py" in out and "Grüße" in out and "\\u" not in out
+    assert json.loads(out)["diagnostics"][0]["file"] == "app/日本.py"
+    assert "app/日本.py:1:1" in format_report(report, "text")
