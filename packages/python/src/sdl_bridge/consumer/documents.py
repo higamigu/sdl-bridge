@@ -9,18 +9,28 @@ from __future__ import annotations
 import ast
 import glob
 import io
+import os
 import re
 import tokenize
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .diagnostics import Diagnostic, display_path
+from .diagnostics import Diagnostic, DiagnosticCode, Severity, display_path
 
 IGNORE_MARKER = "# sdl-bridge-ignore"
 _EXCLUDED_SEGMENTS = frozenset({".venv", "__pycache__", ".git", "node_modules"})
 _NEWLINE = re.compile(r"\r\n|\r|\n")
 _GRAPHQL_SUFFIXES = frozenset({".graphql", ".gql"})
+
+
+def offset_position(text: str, offset: int) -> tuple[int, int]:
+    """1-based (line, column) of a character offset; CRLF, CR and LF are one break."""
+    before = text[:offset]
+    breaks = list(_NEWLINE.finditer(before))
+    line = len(breaks) + 1
+    column = offset - (breaks[-1].end() if breaks else 0) + 1
+    return (line, column)
 
 
 @dataclass(frozen=True)
@@ -79,12 +89,17 @@ def expand_braces(pattern: str) -> list[str]:
     return out
 
 
+def _lexical(path: Path | str) -> Path:
+    """Absolute, normalized path without resolving symlinks (like ``display_path``)."""
+    return Path(os.path.abspath(path))
+
+
 def discover_documents(
     config_dir: Path, patterns: Sequence[str], ignore: Collection[Path]
 ) -> list[Path]:
     """Files matching ``patterns`` under ``config_dir``, sorted and de-duplicated."""
-    base = Path(config_dir).resolve()
-    ignored = {Path(p).resolve() for p in ignore}
+    base = _lexical(config_dir)
+    ignored = {_lexical(p) for p in ignore}
     found: dict[Path, Path] = {}
     for pattern in patterns:
         for expanded in expand_braces(pattern):
@@ -92,17 +107,46 @@ def discover_documents(
                 path = Path(match)
                 if not path.is_file():
                     continue
-                resolved = path.resolve()
-                if resolved in ignored:
+                absolute = _lexical(path)
+                if absolute in ignored:
                     continue
                 try:
-                    parts = resolved.relative_to(base).parts
+                    parts = absolute.relative_to(base).parts
                 except ValueError:
-                    parts = resolved.parts
+                    parts = absolute.parts
                 if _EXCLUDED_SEGMENTS.intersection(parts):
                     continue
-                found.setdefault(resolved, path)
+                found.setdefault(absolute, path)
     return sorted(found.values())
+
+
+@dataclass(frozen=True)
+class _FileContext:
+    """Per-file state shared by the extraction helpers."""
+
+    file: Path
+    shown: str
+    source_name: str
+    names: frozenset[str]
+    fail_on_warnings: bool
+
+    def diag(
+        self,
+        code: DiagnosticCode,
+        severity: Severity,
+        message: str,
+        line: int | None = None,
+        column: int | None = None,
+    ) -> Diagnostic:
+        return Diagnostic(
+            code=code,
+            severity=severity,
+            message=message,
+            source=self.source_name,
+            file=self.shown,
+            line=line,
+            column=column,
+        )
 
 
 def extract_documents(
@@ -114,42 +158,38 @@ def extract_documents(
     fail_on_warnings: bool,
 ) -> ExtractionResult:
     result = ExtractionResult()
-    names = set(call_names)
+    names = frozenset(call_names)
     for file in files:
         result.files.append(file)
         shown = display_path(config_dir, file)
-
-        def diag(code, severity, message, line=None, column=None, *, _shown=shown):
-            return Diagnostic(
-                code=code,
-                severity=severity,
-                message=message,
-                source=source_name,
-                file=_shown,
-                line=line,
-                column=column,
-            )
-
-        suffix = Path(file).suffix.lower()
+        ctx = _FileContext(Path(file), shown, source_name, names, fail_on_warnings)
+        suffix = ctx.file.suffix.lower()
         if suffix not in _GRAPHQL_SUFFIXES and suffix != ".py":
             continue  # only GraphQL and Python files carry documents
         try:
-            # utf-8-sig: a BOM is not part of the Python source
-            encoding = "utf-8-sig" if suffix == ".py" else "utf-8"
-            text = Path(file).read_bytes().decode(encoding)
-        except (UnicodeDecodeError, OSError) as exc:
+            raw = ctx.file.read_bytes()
+        except OSError as exc:
             result.diagnostics.append(
-                diag("DOCUMENT_PARSE_ERROR", "error", f"Cannot read {shown} as UTF-8: {exc}")
+                ctx.diag("DOCUMENT_PARSE_ERROR", "error", f"Cannot read {shown}: {exc}")
+            )
+            continue
+        try:
+            # utf-8-sig: a BOM is not part of the Python source
+            text = raw.decode("utf-8-sig" if suffix == ".py" else "utf-8")
+        except UnicodeDecodeError as exc:
+            result.diagnostics.append(
+                ctx.diag("DOCUMENT_PARSE_ERROR", "error", f"Cannot read {shown} as UTF-8: {exc}")
             )
             continue
         if suffix == ".py":
-            _extract_python(text, file, shown, names, fail_on_warnings, result, diag)
+            _extract_python(text, ctx, result)
         else:
-            result.documents.append(ExtractedDocument(Path(file), shown, text, 1, 1, True))
+            result.documents.append(ExtractedDocument(ctx.file, shown, text, 1, 1, True))
     return result
 
 
-def _extract_python(text, file, shown, names, fail_on_warnings, result, diag) -> None:
+def _extract_python(text: str, ctx: _FileContext, result: ExtractionResult) -> None:
+    file, shown, diag = ctx.file, ctx.shown, ctx.diag
     try:
         tree = ast.parse(text, filename=str(file))
     except SyntaxError as exc:
@@ -173,7 +213,7 @@ def _extract_python(text, file, shown, names, fail_on_warnings, result, diag) ->
     calls = [
         node
         for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and node.args and _call_name(node) in names
+        if isinstance(node, ast.Call) and node.args and _call_name(node) in ctx.names
     ]
     calls.sort(key=lambda n: (n.lineno, n.col_offset))
     for call in calls:
@@ -183,7 +223,7 @@ def _extract_python(text, file, shown, names, fail_on_warnings, result, diag) ->
             continue
         if _is_ignored(lines, call.lineno):
             continue
-        severity = "error" if fail_on_warnings else "warning"
+        severity: Severity = "error" if ctx.fail_on_warnings else "warning"
         result.diagnostics.append(
             diag(
                 "DYNAMIC_DOCUMENT",
@@ -217,7 +257,9 @@ def _char_column(lines: list[str], lineno: int, byte_offset: int) -> int:
     return len(line.encode("utf-8")[:byte_offset].decode("utf-8", errors="ignore")) + 1
 
 
-def _literal_document(text, lines, file, shown, node: ast.Constant) -> ExtractedDocument:
+def _literal_document(
+    text: str, lines: list[str], file: Path, shown: str, node: ast.Constant
+) -> ExtractedDocument:
     value: str = node.value
     segment = ast.get_source_segment(text, node) or ""
     prefix_len = len(segment) - len(segment.lstrip("rRuUbBfF"))
