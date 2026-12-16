@@ -459,14 +459,28 @@ ${BASE_SCHEMA}`;
     await waitForHealth(urlFor(portA), { server: serverA });
 
     const alphaPath = path.join(frontend, "src/graphql/alpha.graphql");
-    await waitFor(() => exists(alphaPath), {
-      timeoutMs: 25_000,
-      message: "source A did not recover after its backend came online",
-    });
-
-    const lockfile = await readJson<Lockfile>(
-      path.join(frontend, ".sdl-bridge.lock.json"),
+    const lockfilePath = path.join(frontend, ".sdl-bridge.lock.json");
+    // Sync writes the snapshot before it updates the lockfile, so wait for
+    // the lockfile entry too, not only for the snapshot file to appear.
+    await waitFor(
+      async () => {
+        if (!(await exists(alphaPath))) {
+          return false;
+        }
+        try {
+          const current = await readJson<Lockfile>(lockfilePath);
+          return current.sources.alpha !== undefined;
+        } catch {
+          return false;
+        }
+      },
+      {
+        timeoutMs: 25_000,
+        message: "source A did not recover after its backend came online",
+      },
     );
+
+    const lockfile = await readJson<Lockfile>(lockfilePath);
     expect(Object.keys(lockfile.sources).sort()).toEqual(["alpha", "beta"]);
     expect(lockfile.sources.alpha?.sdlHash).toBe(
       sha256Hex(await fs.readFile(alphaPath)),
