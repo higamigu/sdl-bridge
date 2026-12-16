@@ -20,6 +20,7 @@ from .diagnostics import Diagnostic, display_path
 IGNORE_MARKER = "# sdl-bridge-ignore"
 _EXCLUDED_SEGMENTS = frozenset({".venv", "__pycache__", ".git", "node_modules"})
 _NEWLINE = re.compile(r"\r\n|\r|\n")
+_GRAPHQL_SUFFIXES = frozenset({".graphql", ".gql"})
 
 
 @dataclass(frozen=True)
@@ -129,14 +130,19 @@ def extract_documents(
                 column=column,
             )
 
+        suffix = Path(file).suffix.lower()
+        if suffix not in _GRAPHQL_SUFFIXES and suffix != ".py":
+            continue  # only GraphQL and Python files carry documents
         try:
-            text = Path(file).read_bytes().decode("utf-8")
+            # utf-8-sig: a BOM is not part of the Python source
+            encoding = "utf-8-sig" if suffix == ".py" else "utf-8"
+            text = Path(file).read_bytes().decode(encoding)
         except (UnicodeDecodeError, OSError) as exc:
             result.diagnostics.append(
                 diag("DOCUMENT_PARSE_ERROR", "error", f"Cannot read {shown} as UTF-8: {exc}")
             )
             continue
-        if Path(file).suffix == ".py":
+        if suffix == ".py":
             _extract_python(text, file, shown, names, fail_on_warnings, result, diag)
         else:
             result.documents.append(ExtractedDocument(Path(file), shown, text, 1, 1, True))
@@ -218,6 +224,7 @@ def _literal_document(text, lines, file, shown, node: ast.Constant) -> Extracted
     rest = segment[prefix_len:]
     quote = rest[:3] if rest[:3] in ('"""', "'''") else rest[:1]
     body = rest[len(quote) : len(rest) - len(quote)]
+    body = _NEWLINE.sub("\n", body)  # Python normalizes newlines inside literals
     exact = _is_single_string_token(segment) and body == value
     column = _char_column(lines, node.lineno, node.col_offset) + prefix_len + len(quote)
     return ExtractedDocument(Path(file), shown, value, node.lineno, column, exact)

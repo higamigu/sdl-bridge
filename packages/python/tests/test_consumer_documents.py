@@ -160,3 +160,36 @@ def test_discover_respects_ignores_and_dedupes(tmp_path):
         ignore={types},
     )
     assert found == [a, b]
+
+
+def test_non_graphql_non_python_files_are_ignored(tmp_path):
+    files = []
+    for name, text in (("a.json", "{}"), ("b.md", "# hi"), ("c.GRAPHQL", "query C { c }")):
+        f = tmp_path / name
+        f.write_text(text)
+        files.append(f)
+    result = _extract(tmp_path, files)
+    assert result.diagnostics == []
+    assert [d.display_file for d in result.documents] == ["c.GRAPHQL"]
+
+
+def test_python_file_with_bom_is_extracted(tmp_path):
+    f = tmp_path / "bom.py"
+    f.write_bytes(b"\xef\xbb\xbf" + b'X = gql("query B { b }")\n')
+    result = _extract(tmp_path, [f])
+    assert result.diagnostics == []
+    [doc] = result.documents
+    assert doc.text == "query B { b }"
+
+
+def test_crlf_python_reports_same_positions_as_lf(tmp_path):
+    source = 'X = gql("""\n    query A {\n        a\n    }\n""")\nY = gql("q")\n'
+    lf = tmp_path / "lf.py"
+    crlf = tmp_path / "crlf.py"
+    lf.write_bytes(source.encode())
+    crlf.write_bytes(source.replace("\n", "\r\n").encode())
+    a = _extract(tmp_path, [lf]).documents
+    b = _extract(tmp_path, [crlf]).documents
+    assert [(d.line, d.column, d.exact) for d in a] == [(d.line, d.column, d.exact) for d in b]
+    assert a[0].exact and b[0].exact
+    assert b[0].map_location(3, 9) == a[0].map_location(3, 9)
