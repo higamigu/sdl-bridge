@@ -34,6 +34,7 @@ class HttpEndpoint:
     url: str
     headers: dict[str, str]
     timeout_ms: int | None
+    poll_interval_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class FileEndpoint:
 class CommandEndpoint:
     cmd: str
     cwd: str | None
+    watch_paths: tuple[str, ...] = ()
 
 
 Endpoint = Union[HttpEndpoint, FileEndpoint, CommandEndpoint]
@@ -191,6 +193,15 @@ def _string_list(value: Any, location: str, *, allow_empty: bool) -> tuple[str, 
     return tuple(value)
 
 
+def _optional_positive_int(table: dict[str, Any], key: str, location: str) -> int | None:
+    value = table.get(key)
+    if value is not None and (
+        not isinstance(value, int) or isinstance(value, bool) or value <= 0
+    ):
+        raise ConfigError(f"{location}.{key} must be a positive integer.")
+    return value
+
+
 def _choice(value: Any, location: str, choices: tuple[str, ...]) -> Any:
     if value not in choices:
         raise ConfigError(
@@ -204,7 +215,9 @@ def _endpoint(value: Any, location: str) -> Endpoint:
         raise ConfigError(f"{location} must be a table.")
     kind = value.get("type")
     if kind == "http":
-        table = _table(value, location, {"type", "url", "headers", "timeout_ms"})
+        table = _table(
+            value, location, {"type", "url", "headers", "timeout_ms", "poll_interval_ms"}
+        )
         url = _string(table.get("url"), f"{location}.url")
         if not url.startswith(("http://", "https://")):
             raise ConfigError(f"{location}.url must use http or https.")
@@ -213,20 +226,23 @@ def _endpoint(value: Any, location: str) -> Endpoint:
             isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
         ):
             raise ConfigError(f"{location}.headers must be a table of strings.")
-        timeout = table.get("timeout_ms")
-        if timeout is not None and (
-            not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0
-        ):
-            raise ConfigError(f"{location}.timeout_ms must be a positive integer.")
-        return HttpEndpoint(url=url, headers=dict(headers), timeout_ms=timeout)
+        return HttpEndpoint(
+            url=url,
+            headers=dict(headers),
+            timeout_ms=_optional_positive_int(table, "timeout_ms", location),
+            poll_interval_ms=_optional_positive_int(table, "poll_interval_ms", location),
+        )
     if kind == "file":
         table = _table(value, location, {"type", "path"})
         return FileEndpoint(path=_string(table.get("path"), f"{location}.path"))
     if kind == "command":
-        table = _table(value, location, {"type", "cmd", "cwd"})
+        table = _table(value, location, {"type", "cmd", "cwd", "watch_paths"})
         return CommandEndpoint(
             cmd=_string(table.get("cmd"), f"{location}.cmd"),
             cwd=_optional_string(table, "cwd", location),
+            watch_paths=_string_list(
+                table.get("watch_paths", []), f"{location}.watch_paths", allow_empty=True
+            ),
         )
     raise ConfigError(f"{location}.type must be one of 'http', 'file' or 'command'.")
 

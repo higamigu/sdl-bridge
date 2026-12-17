@@ -1,6 +1,6 @@
 # Python consumer for `sdl-bridge` — design summary
 
-Date: 2026-12-16
+Date: 2026-12-16 (updated 2026-12-17: `consumer watch`)
 Status: implemented
 
 ## Purpose
@@ -25,8 +25,9 @@ from the JavaScript implementation.
 
 In scope:
 
-- `sdl-bridge consumer sync`, `validate`, and `check`, mirroring the JS
-  commands, flags, output formats, and exit-code precedence (`5 > 3 > 1 > 4 > 2 > 0`).
+- `sdl-bridge consumer sync`, `watch`, `validate`, and `check`, mirroring the
+  JS commands, flags, output formats, and exit-code precedence
+  (`5 > 3 > 1 > 4 > 2 > 0`).
 - Config under `[tool.sdl_bridge]` and `[tool.sdl_bridge.sources.<name>]` in
   `pyproject.toml`, alongside existing producer keys.
 - Static discovery in `.graphql`/`.gql` files and string-literal calls in `.py`
@@ -35,9 +36,10 @@ In scope:
 - JS lockfile v1 compatibility with cross-process locking.
 - A pytest helper and an offline pre-commit integration.
 
-Out of scope for this version: `consumer watch`, a generated HTTP client,
-runtime response validation, Apollo client-only schema features, and delegation
-to third-party code generators. The `custom` hook covers external generators.
+Out of scope for this version: a generated HTTP client, runtime response
+validation, Apollo client-only schema features, delegation to third-party code
+generators, and bundler-style dev-server integration. The `custom` hook covers
+external generators.
 
 ## Key decisions
 
@@ -45,11 +47,12 @@ to third-party code generators. The `custom` hook covers external generators.
 
 - Python uses snake_case equivalents of JS config keys.
 - `http` sources support sdl-bridge base URLs, direct static SDL URLs, optional
-  `headers`, and `timeout_ms`; `${VAR}` references in headers resolve from the
-  environment at contact time so offline validation still works when credentials
-  are absent.
+  `headers`, `timeout_ms`, and `poll_interval_ms` (watch only); `${VAR}`
+  references in headers resolve from the environment at contact time so offline
+  validation still works when credentials are absent.
 - `file` sources read a local SDL path. `command` sources run a configured
-  command and capture stdout as SDL bytes.
+  command and capture stdout as SDL bytes; optional `watch_paths` re-run it
+  during `watch`.
 - Paths resolve relative to the directory containing `pyproject.toml`.
 - Configured `command` sources and `custom` output hooks execute through a
   shell, matching JS, and treat command configuration as trusted project code.
@@ -59,6 +62,48 @@ to third-party code generators. The `custom` hook covers external generators.
   not survive a timed-out run.
 - If `outputs.sdl` is omitted, the snapshot is cached under
   `.sdl-bridge/cache/` and excluded from tamper checks.
+
+### Watch
+
+`consumer watch` follows the JS `BridgeCoordinator.start()` behavior. The SSE
+connector was ported from an earlier prototype that shipped the consumer as a
+separate `sdl-bridge-consumer` distribution; that packaging was not adopted.
+
+- Threads, not asyncio: the rest of the consumer is synchronous and uses the
+  standard library HTTP client, so `watch` runs one daemon thread per connector
+  and per document watcher and adds no dependencies (`watchfiles` is already a
+  producer dependency). A per-source lock serializes each source's pipeline;
+  distinct sources run concurrently and fail in isolation.
+- `watch` follows each source's `source` endpoint; `ci_source` is never used.
+- `http` base URLs: the first fetch is conditional on the lockfile hash, and a
+  `304` is trusted only when the snapshot, artifacts and lockfile are intact;
+  otherwise the schema is downloaded unconditionally. The connector then
+  subscribes to `/v1/events`. `connected` and `schema_updated` events whose hash
+  differs from the last processed one trigger an unconditional fetch;
+  `schema_error` is logged. On disconnect it reconnects with jittered backoff
+  (500 ms × 2ⁿ, capped at 10 s, ±20%) and fetches before every reconnect, so
+  changes made while the stream was down are not lost.
+- An endpoint answering `/v1/events` with 404/405 or a non-SSE content type, and
+  any direct `.graphql`/`.gql` URL, is polled every `poll_interval_ms`
+  (default 5000). Polling sends the server's own last `ETag`, since static hosts
+  often use opaque ETags.
+- `file` sources watch the file's parent directory, so replacing the file by
+  rename is detected. `command` sources run once at start and again when a
+  `watch_paths` entry changes; entries resolve against the command's `cwd`.
+- Sources with `codegen` or `custom` outputs also watch their `documents` and
+  regenerate from the local snapshot when one changes. A document that fails
+  validation is logged and watching continues.
+- **Deliberate JS divergences:** documents are watched for `custom` outputs too,
+  not only `codegen`, because the Python `inputsHash` covers documents for both.
+  An SSE stream silent for 60 s (four producer heartbeats) is treated as dead and
+  reconnected. `watchfiles` can drop a change made shortly after its loop resumes
+  from a previous change, so each watcher re-checks once on its next idle tick
+  (about 1 s later). For documents and files this re-runs the short-circuiting
+  pipeline; for commands it compares a stat fingerprint of `watch_paths`.
+- Configuration errors (unknown `--source`, unset header variables, invalid
+  lockfile) exit 5 before anything starts. Fetch and pipeline failures at
+  runtime are logged and retried on the next event; `watch` exits 0 on
+  `SIGINT`/`SIGTERM`.
 
 ### Validation and extraction
 

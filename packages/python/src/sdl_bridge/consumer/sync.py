@@ -257,6 +257,39 @@ def _run_custom(
         )
 
 
+def local_state_is_current(
+    config: ConsumerConfig, source: SourceConfig, sdl_hash: str
+) -> bool:
+    """True when the snapshot, artifacts and lockfile already match *sdl_hash*.
+
+    Used by ``watch`` after a 304 to decide whether a forced download is needed.
+    """
+    try:
+        entry = read_lockfile(config.lockfile).get(source.name)
+        documents = _discover(config, source)
+        inputs_hash = compute_inputs_hash(config, source, sdl_hash, documents)
+    except (SdlBridgeError, OSError):
+        return False
+    return _is_current(
+        config, entry, source.snapshot_path(config.config_dir), sdl_hash, inputs_hash
+    )
+
+
+def sync_payload(
+    config: ConsumerConfig,
+    source: SourceConfig,
+    payload: SdlPayload,
+    *,
+    force: bool = False,
+) -> SyncOutcome:
+    """Run the artifact pipeline for SDL bytes that were already fetched.
+
+    Raises on failure (unlike :func:`sync_sources`, which reports per source).
+    """
+    entry = read_lockfile(config.lockfile).get(source.name)
+    return _apply_payload(config, source, payload, entry, force=force)
+
+
 def _sync_source(
     config: ConsumerConfig,
     source: SourceConfig,
@@ -266,12 +299,23 @@ def _sync_source(
     environ: Mapping[str, str],
 ) -> SyncOutcome:
     snapshot = source.snapshot_path(config.config_dir)
-    snapshot_shown = display_path(config.config_dir, snapshot)
     entry = read_lockfile(config.lockfile).get(source.name)
-
     payload = _fetch(
         config, source, entry, snapshot, ci=ci, force=force, environ=environ
     )
+    return _apply_payload(config, source, payload, entry, force=force)
+
+
+def _apply_payload(
+    config: ConsumerConfig,
+    source: SourceConfig,
+    payload: SdlPayload,
+    entry: LockEntry | None,
+    *,
+    force: bool,
+) -> SyncOutcome:
+    snapshot = source.snapshot_path(config.config_dir)
+    snapshot_shown = display_path(config.config_dir, snapshot)
     documents = _discover(config, source)
     inputs_hash = compute_inputs_hash(config, source, payload.hash, documents)
     if not force and _is_current(config, entry, snapshot, payload.hash, inputs_hash):

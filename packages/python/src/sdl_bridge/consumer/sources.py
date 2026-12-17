@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import subprocess
@@ -36,6 +37,7 @@ class SdlPayload:
     data: bytes
     hash: str
     source_id: str | None = None
+    etag: str | None = None
 
     @property
     def text(self) -> str:
@@ -60,11 +62,12 @@ def is_static_sdl_url(url: str) -> bool:
     return urlsplit(url).path.lower().endswith((".graphql", ".gql"))
 
 
-def _etag_for(digest: str) -> str:
+def etag_for(digest: str) -> str:
+    """The protocol's strong ETag for an SDL hash."""
     return f'"sha256-{digest}"'
 
 
-def _is_sha256_hex(value: object) -> bool:
+def is_sha256_hex(value: object) -> bool:
     return (
         isinstance(value, str)
         and len(value) == 64
@@ -140,23 +143,38 @@ def _http_get(
         raise ConnectorError(f"Could not reach {url}: {exc}") from exc
 
 
-def _fetch_http(
+@dataclass(frozen=True)
+class HttpFetch:
+    """One schema GET: ``payload`` is ``None`` on 304; ``etag`` is the server's."""
+
+    payload: SdlPayload | None
+    etag: str | None
+
+
+def schema_url(endpoint: HttpEndpoint) -> str:
+    if is_static_sdl_url(endpoint.url):
+        return endpoint.url
+    return f"{endpoint.url.rstrip('/')}/v1/schema.graphql"
+
+
+def fetch_http(
     endpoint: HttpEndpoint,
     environ: Mapping[str, str],
+    *,
     timeout_s: float,
-    if_none_match_hash: str | None,
-) -> SdlPayload | None:
-    base = endpoint.url.rstrip("/")
-    static = is_static_sdl_url(endpoint.url)
-    url = endpoint.url if static else f"{base}/v1/schema.graphql"
+    if_none_match: str | None,
+) -> HttpFetch:
+    """GET the schema, sending *if_none_match* verbatim when given."""
+    url = schema_url(endpoint)
     headers = {**resolve_headers(endpoint, environ), "Accept": _ACCEPT}
-    if if_none_match_hash is not None:
-        headers["If-None-Match"] = _etag_for(if_none_match_hash)
+    if if_none_match is not None:
+        headers["If-None-Match"] = if_none_match
     status, response_headers, body = _http_get(
         url, headers, timeout_s, tuple(endpoint.headers)
     )
+    etag = response_headers.get("ETag")
     if status == 304:
-        return None
+        return HttpFetch(None, etag)
     if status != 200:
         raise ConnectorError(f"{url} responded with HTTP {status}", status=status)
     digest = hash_bytes(body)
@@ -169,7 +187,72 @@ def _fetch_http(
             claimed,
             digest,
         )
-    return SdlPayload(body, digest, response_headers.get("X-SDL-Source-Id"))
+    return HttpFetch(
+        SdlPayload(body, digest, response_headers.get("X-SDL-Source-Id"), etag), etag
+    )
+
+
+def _fetch_http(
+    endpoint: HttpEndpoint,
+    environ: Mapping[str, str],
+    timeout_s: float,
+    if_none_match_hash: str | None,
+) -> SdlPayload | None:
+    return fetch_http(
+        endpoint,
+        environ,
+        timeout_s=timeout_s,
+        if_none_match=None if if_none_match_hash is None else etag_for(if_none_match_hash),
+    ).payload
+
+
+class NotEventStreamError(ConnectorError):
+    """The endpoint does not serve the v1 ``/v1/events`` stream."""
+
+
+def open_event_stream(
+    endpoint: HttpEndpoint, environ: Mapping[str, str], timeout_s: float
+) -> http.client.HTTPResponse:
+    """Open ``/v1/events``; the caller reads and closes the streaming response.
+
+    Raises :class:`NotEventStreamError` for 404/405 or a non-SSE content type.
+    """
+    url = f"{endpoint.url.rstrip('/')}/v1/events"
+    headers = {
+        **resolve_headers(endpoint, environ),
+        "Accept": "text/event-stream",
+        "Cache-Control": "no-cache",
+    }
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(_SafeRedirectHandler(tuple(endpoint.headers)))
+    try:
+        response = opener.open(request, timeout=timeout_s)
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read()
+        except OSError:
+            body = b""
+        finally:
+            exc.close()
+        if exc.code in (404, 405):
+            raise NotEventStreamError(f"{url} responded with HTTP {exc.code}") from exc
+        snippet = body.decode("utf-8", errors="replace").strip()[:200]
+        raise ConnectorError(
+            f"{url} rejected the event stream with HTTP {exc.code}"
+            + (f": {snippet}" if snippet else ""),
+            status=exc.code,
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise ConnectorError(f"Could not reach {url}: {exc.reason}") from exc
+    except (TimeoutError, OSError) as exc:
+        raise ConnectorError(f"Could not reach {url}: {exc}") from exc
+    content_type = response.headers.get("Content-Type") or ""
+    if "text/event-stream" not in content_type.lower():
+        response.close()
+        raise NotEventStreamError(
+            f"{url} returned content type {content_type or '<missing>'}, not an event stream"
+        )
+    return response
 
 
 def _read_file(endpoint: FileEndpoint, config_dir: Path) -> SdlPayload:
@@ -240,7 +323,7 @@ def _fetch_health(
     if not isinstance(parsed, dict) or not isinstance(parsed.get("status"), str):
         return None
     digest = parsed.get("hash")
-    return Health(parsed["status"], digest if _is_sha256_hex(digest) else None)
+    return Health(parsed["status"], digest if is_sha256_hex(digest) else None)
 
 
 def _probe_http(

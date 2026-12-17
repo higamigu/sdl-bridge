@@ -269,6 +269,46 @@ def test_timeout_ms_must_be_positive_integer(consumer_project, value):
         load_consumer_config()
 
 
+def test_poll_interval_ms_accepted_and_defaults_to_none(consumer_project):
+    consumer_project.write_pyproject(MINIMAL)
+    assert load_consumer_config().sources["upstream"].source.poll_interval_ms is None
+    consumer_project.write_pyproject(
+        MINIMAL.replace('type = "http",', 'type = "http", poll_interval_ms = 750,')
+    )
+    assert load_consumer_config().sources["upstream"].source.poll_interval_ms == 750
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "2.5", "false"])
+def test_poll_interval_ms_must_be_positive_integer(consumer_project, value):
+    consumer_project.write_pyproject(
+        MINIMAL.replace('type = "http",', f'type = "http", poll_interval_ms = {value},')
+    )
+    with pytest.raises(ConfigError, match="poll_interval_ms must be a positive integer"):
+        load_consumer_config()
+
+
+def _command_source(extra: str) -> str:
+    http_line = next(line for line in MINIMAL.splitlines() if line.startswith("source ="))
+    return MINIMAL.replace(
+        http_line, f'source = {{ type = "command", cmd = "cat schema.graphql"{extra} }}'
+    )
+
+
+def test_command_watch_paths(consumer_project):
+    consumer_project.write_pyproject(_command_source(""))
+    assert load_consumer_config().sources["upstream"].source.watch_paths == ()
+    consumer_project.write_pyproject(_command_source(', watch_paths = ["schema.graphql", "src"]'))
+    endpoint = load_consumer_config().sources["upstream"].source
+    assert endpoint.watch_paths == ("schema.graphql", "src")
+
+
+@pytest.mark.parametrize("value", ['"src"', "[1]", '[""]'])
+def test_command_watch_paths_must_be_string_list(consumer_project, value):
+    consumer_project.write_pyproject(_command_source(f", watch_paths = {value}"))
+    with pytest.raises(ConfigError, match="watch_paths must be a list of non-empty strings"):
+        load_consumer_config()
+
+
 @pytest.mark.parametrize(
     ("line", "message"),
     [

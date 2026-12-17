@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import queue
 import textwrap
 import threading
 import uuid
@@ -98,7 +99,10 @@ class FakeUpstream:
         self.schema_status: int = 200
         self.static_path: str = "/schema.graphql"
         self.schema_hash_header: str | None = None
+        self.events_enabled: bool = False
         self.requests: list[dict[str, Any]] = []
+        self._streams: list[queue.Queue[tuple[str, dict[str, Any]] | None]] = []
+        self._streams_lock = threading.Lock()
         self._stopped = False
         outer = self
 
@@ -117,6 +121,34 @@ class FakeUpstream:
                 if status != 304:
                     self.wfile.write(body)
 
+            def _stream_events(self, digest: str) -> None:
+                inbox: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+                inbox.put(("connected", {"sourceId": "upstream", "hash": digest}))
+                with outer._streams_lock:
+                    outer._streams.append(inbox)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                try:
+                    while not outer._stopped:
+                        try:
+                            item = inbox.get(timeout=0.05)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            return
+                        event, data = item
+                        self.wfile.write(
+                            f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+                        )
+                        self.wfile.flush()
+                except OSError:
+                    pass
+                finally:
+                    with outer._streams_lock:
+                        outer._streams.remove(inbox)
+
             def do_GET(self) -> None:  # noqa: N802
                 outer.requests.append(
                     {
@@ -126,7 +158,9 @@ class FakeUpstream:
                     }
                 )
                 digest = hashlib.sha256(outer.sdl).hexdigest()
-                if self.path == "/v1/health":
+                if self.path == "/v1/events" and outer.events_enabled:
+                    self._stream_events(digest)
+                elif self.path == "/v1/health":
                     body = json.dumps(
                         {
                             "protocolVersion": 1,
@@ -170,6 +204,26 @@ class FakeUpstream:
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    @property
+    def stream_count(self) -> int:
+        with self._streams_lock:
+            return len(self._streams)
+
+    def push_event(self, event: str, data: dict[str, Any]) -> None:
+        with self._streams_lock:
+            for inbox in self._streams:
+                inbox.put((event, data))
+
+    def close_streams(self) -> None:
+        with self._streams_lock:
+            for inbox in self._streams:
+                inbox.put(None)
+
+    def set_sdl(self, sdl: bytes) -> str:
+        """Replace the served schema and return its hash."""
+        self.sdl = sdl
+        return hashlib.sha256(sdl).hexdigest()
 
     def stop(self) -> None:
         if self._stopped:

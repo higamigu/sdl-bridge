@@ -20,7 +20,7 @@ Dev-only GraphQL SDL synchronization and validation tool that eliminates backend
 
 | Package | Registry | Description |
 |---|---|---|
-| `sdl-bridge` (`sdl-bridge[strawberry]`) | PyPI | Python dev watcher, HTTP/SSE server (`/v1/*`), exporter, snapshot/breaking-change checker, `consumer` commands (sync, offline operation validation, `TypedDict` codegen), and `pytest` helpers |
+| `sdl-bridge` (`sdl-bridge[strawberry]`) | PyPI | Python dev watcher, HTTP/SSE server (`/v1/*`), exporter, snapshot/breaking-change checker, `consumer` commands (sync, watch, offline operation validation, `TypedDict` codegen), and `pytest` helpers |
 | `@sdl-bridge/core` | npm | Multi-source watcher engine, lockfile v1, atomic FS, codegen/custom pipeline, offline validator, and guard |
 | `@sdl-bridge/cli` | npm | Frontend CLI (`watch`, `sync`, `validate`, `check`) with `text`, `json`, and `github` formatters |
 | `@sdl-bridge/unplugin` | npm | Bundler plugins for Vite, Webpack, Rspack, and Rollup |
@@ -135,7 +135,7 @@ call_names = ["gql", "graphql"]
 
 **Path resolution.** Every relative path in `[tool.sdl_bridge]` (`documents` globs, `outputs`, `file` sources, `command` `cwd`, `lockfile`) resolves against the directory that contains the `pyproject.toml` (the config dir), not the current working directory. `sdl-bridge` finds that file by walking up from the current directory, so commands behave the same from any subdirectory.
 
-Source types: `http` (an sdl-bridge server base URL or a direct SDL URL; `headers` support `${VAR}`, resolved only when the source is contacted), `file` (`path`), and `command` (`cmd`, `cwd`). Configured command sources and custom output hooks execute through a shell, matching the JavaScript implementation; use them only with trusted project configuration. Custom hooks receive `SDL_BRIDGE_SOURCE`, `SDL_BRIDGE_SDL_PATH` (absolute snapshot path), and `SDL_BRIDGE_HASH` in their environment.
+Source types: `http` (an sdl-bridge server base URL or a direct SDL URL; `headers` support `${VAR}`, resolved only when the source is contacted; `poll_interval_ms` sets the `watch` polling interval for URLs without an event stream), `file` (`path`), and `command` (`cmd`, `cwd`, and optional `watch_paths` that re-run it during `watch`). Configured command sources and custom output hooks execute through a shell, matching the JavaScript implementation; use them only with trusted project configuration. Custom hooks receive `SDL_BRIDGE_SOURCE`, `SDL_BRIDGE_SDL_PATH` (absolute snapshot path), and `SDL_BRIDGE_HASH` in their environment.
 
 Operations are found statically (`ast`, nothing is imported) in `.graphql`/`.gql` files and in the first string-literal argument of calls named in `call_names`. Define the marker in your project:
 
@@ -149,10 +149,11 @@ Dynamic strings (f-strings, variables) produce a `DYNAMIC_DOCUMENT` warning; sil
 | Command | Purpose |
 |---|---|
 | `sdl-bridge consumer sync [--source NAME] [--ci] [--force]` | Fetch snapshots, run codegen and `custom`, update `.sdl-bridge.lock.json` |
+| `sdl-bridge consumer watch [--source NAME] [--log-level LEVEL]` | Keep snapshots and generated types in sync until interrupted: follows the upstream's SSE stream (or polls), re-reads `file` sources, re-runs `command` sources on `watch_paths` changes, and regenerates when `documents` change |
 | `sdl-bridge consumer validate [--source NAME] [--format text\|json\|github]` | Offline validation against the local snapshots |
 | `sdl-bridge consumer check [--source NAME] [--ci] [--stale-policy MODE] [--offline] [--no-tamper-check] [--artifacts] [--format ...]` | `validate` + tamper check + stale policy; `--artifacts` also fails on stale generated types |
 
-Exit codes: `0` ok, `1` invalid operations, `2` stale schema, `3` tampered or stale artifact, `4` source unreachable (strict), `5` config/snapshot/internal error; precedence `5 > 3 > 1 > 4 > 2 > 0`, warnings never change the code. `sync` exits `0` when all sources succeed, `1` when any fails, `5` on config errors.
+Exit codes: `0` ok, `1` invalid operations, `2` stale schema, `3` tampered or stale artifact, `4` source unreachable (strict), `5` config/snapshot/internal error; precedence `5 > 3 > 1 > 4 > 2 > 0`, warnings never change the code. `sync` exits `0` when all sources succeed, `1` when any fails, `5` on config errors. `watch` logs runtime failures and keeps going; it exits `0` on Ctrl+C/`SIGTERM` and `5` on config errors.
 
 **Self-contained fragments.** Unlike the JS consumer, every document must define the fragments it spreads: a call site sends exactly the string it wraps, so a spread of a fragment defined elsewhere would pass `check` and be rejected by the upstream server. Otherwise the check reports `UNKNOWN_FRAGMENT`.
 
