@@ -1,0 +1,2 @@
+[environment]
+python = "packages/python/.venv"
