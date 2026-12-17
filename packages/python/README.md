@@ -78,7 +78,7 @@ def test_schema_contract():
 
 ## Consumer Commands
 
-`sdl-bridge consumer sync | validate | check` validates GraphQL operations in your Python code against another service's schema snapshot and can generate `TypedDict` types. Run the check in pre-commit as a `repo: local` hook (it uses the `sdl-bridge` installed in your dev environment):
+`sdl-bridge consumer sync | watch | validate | check` validates GraphQL operations in your Python code against another service's schema snapshot and can generate `TypedDict` types. `watch` keeps the snapshot and generated types current while you develop. Run the check in pre-commit as a `repo: local` hook (it uses the `sdl-bridge` installed in your dev environment):
 
 ```yaml
 repos:

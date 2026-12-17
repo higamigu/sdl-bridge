@@ -1,10 +1,15 @@
-"""``sdl-bridge consumer`` command group: sync, validate and check."""
+"""``sdl-bridge consumer`` command group: sync, watch, validate and check."""
 
 from __future__ import annotations
 
 import functools
+import logging
 import os
-from collections.abc import Callable
+import signal
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, NoReturn, TypeVar
 
 import click
@@ -16,11 +21,19 @@ from .formatters import format_report
 from .guard import run_check
 from .sync import sync_sources
 from .validate import validate_all
+from .watch import run_watch
 
 F = TypeVar("F", bound=Callable[..., Any])
 
 _FORMATS = click.Choice(["text", "json", "github"])
 _POLICIES = click.Choice(["off", "warn", "if-reachable", "strict"])
+_LOG_LEVELS = {
+    "silent": logging.CRITICAL + 1,
+    "error": logging.ERROR,
+    "warn": logging.WARNING,
+    "info": logging.INFO,
+    "debug": logging.DEBUG,
+}
 
 
 def _emit(text: str, *, nl: bool = False) -> None:
@@ -129,6 +142,56 @@ def sync(sources: tuple[str, ...], ci: bool, force: bool) -> None:
             _emit(f"{outcome.source}: warning: {warning.message}{where}", nl=True)
         failed = failed or outcome.status == "failed"
     raise SystemExit(1 if failed else 0)
+
+
+@contextmanager
+def _stderr_logging(level: str) -> Iterator[None]:
+    """Route consumer log records to stderr for the duration of a command."""
+    log = logging.getLogger("sdl_bridge.consumer")
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("sdl-bridge: %(message)s"))
+    previous = log.level
+    log.setLevel(_LOG_LEVELS[level])
+    log.addHandler(handler)
+    try:
+        yield
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(previous)
+
+
+@contextmanager
+def _stop_on_sigterm(stop: threading.Event) -> Iterator[None]:
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@consumer.command()
+@_source_option
+@click.option(
+    "--log-level",
+    type=click.Choice(list(_LOG_LEVELS)),
+    default="info",
+    show_default=True,
+)
+@_guarded
+def watch(sources: tuple[str, ...], log_level: str) -> None:
+    """Watch sources and regenerate artifacts until interrupted."""
+
+    config = load_consumer_config()
+    stop = threading.Event()
+    with _stderr_logging(log_level), _stop_on_sigterm(stop):
+        try:
+            run_watch(config, list(sources) or None, stop=stop, environ=os.environ)
+        except KeyboardInterrupt:
+            pass
+    raise SystemExit(0)
 
 
 @consumer.command()
