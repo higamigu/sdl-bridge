@@ -1,0 +1,71 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in sdl-bridge
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill out as much of the form as you can.
+        For security vulnerabilities, do not open a public issue; email higamigu@gmail.com instead.
+  - type: dropdown
+    id: package
+    attributes:
+      label: Affected package
+      options:
+        - sdl-bridge (Python)
+        - "@sdl-bridge/core"
+        - "@sdl-bridge/cli"
+        - "@sdl-bridge/unplugin"
+        - Protocol / other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The version of the affected package.
+      placeholder: "e.g. 0.3.0 or 0.2.2"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and concisely.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal config, commands, or code that reproduce the issue.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python/Node/pnpm versions, GraphQL server/framework, bundler, etc.
+      placeholder: |
+        - OS:
+        - Python:
+        - Node / pnpm:
+        - Framework / bundler:
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      description: Paste any error messages or command output.
+      render: shell
+    validations:
+      required: false

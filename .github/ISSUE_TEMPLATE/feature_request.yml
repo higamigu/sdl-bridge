@@ -1,0 +1,45 @@
+name: Feature Request
+description: Suggest a new feature or improvement for sdl-bridge
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem are you trying to solve? What is missing or cumbersome today?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the feature or change you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any other approaches or workarounds you have considered.
+    validations:
+      required: false
+  - type: dropdown
+    id: package
+    attributes:
+      label: Relevant package
+      options:
+        - sdl-bridge (Python)
+        - "@sdl-bridge/core"
+        - "@sdl-bridge/cli"
+        - "@sdl-bridge/unplugin"
+        - Protocol / other
+        - Not sure
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Examples, config snippets, or links to related issues.
+    validations:
+      required: false

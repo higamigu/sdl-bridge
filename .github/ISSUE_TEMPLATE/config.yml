@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation and design
+    url: https://github.com/higamigu/sdl-bridge/blob/main/docs/DESIGN.md
+    about: Read the architecture and wire protocol specification.
+  - name: Contributing guide
+    url: https://github.com/higamigu/sdl-bridge/blob/main/CONTRIBUTING.md
+    about: Development setup, tests, and pull request guidelines.
