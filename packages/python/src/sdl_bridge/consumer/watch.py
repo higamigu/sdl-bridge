@@ -666,7 +666,7 @@ class ConsumerWatch:
         if source.codegen is None and source.custom is None:
             return []
         config_dir = self.config.config_dir
-        ignored = {_real(path) for path in generated_paths(self.config, source)}
+        ignored = {_real(path) for path in generated_paths(self.config)}
         ignored.add(_real(self.config.lockfile))
         snapshot = source.snapshot_path(config_dir)
 

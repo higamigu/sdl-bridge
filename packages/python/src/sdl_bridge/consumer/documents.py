@@ -160,19 +160,23 @@ def extract_documents(
     result = ExtractionResult()
     names = frozenset(call_names)
     for file in files:
-        result.files.append(file)
         shown = display_path(config_dir, file)
         ctx = _FileContext(Path(file), shown, source_name, names, fail_on_warnings)
         suffix = ctx.file.suffix.lower()
         if suffix not in _GRAPHQL_SUFFIXES and suffix != ".py":
+            result.files.append(file)
             continue  # only GraphQL and Python files carry documents
         try:
             raw = ctx.file.read_bytes()
+        except FileNotFoundError:
+            continue  # deleted since discovery (editor save, branch switch)
         except OSError as exc:
+            result.files.append(file)
             result.diagnostics.append(
                 ctx.diag("DOCUMENT_PARSE_ERROR", "error", f"Cannot read {shown}: {exc}")
             )
             continue
+        result.files.append(file)
         try:
             # utf-8-sig: a BOM is not part of the Python source
             text = raw.decode("utf-8-sig" if suffix == ".py" else "utf-8")

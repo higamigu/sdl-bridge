@@ -33,7 +33,7 @@ from .sources import SdlPayload, fetch_sdl
 from .validate import generated_paths, validate_documents
 
 CUSTOM_TIMEOUT_S = 300.0
-INPUTS_HASH_VERSION = 1
+INPUTS_HASH_VERSION = 2
 _MAX_REPORTED_ERRORS = 5
 
 
@@ -53,8 +53,55 @@ class RenderResult:
 
 def _discover(config: ConsumerConfig, source: SourceConfig) -> list[Path]:
     return discover_documents(
-        config.config_dir, source.documents, generated_paths(config, source)
+        config.config_dir, source.documents, generated_paths(config)
     )
+
+
+def _read_documents(documents: Sequence[Path]) -> dict[Path, bytes]:
+    """Contents by path; files deleted since discovery are left out."""
+    contents = {path: _read_optional(path) for path in documents}
+    return {path: data for path, data in contents.items() if data is not None}
+
+
+def _hash_files(config: ConsumerConfig, contents: Mapping[Path, bytes]) -> list[list[str]]:
+    return sorted(
+        [display_path(config.config_dir, path), hash_artifact(data)]
+        for path, data in contents.items()
+    )
+
+
+def _hash_operations(
+    config: ConsumerConfig, source: SourceConfig, contents: Mapping[Path, bytes]
+) -> list[list[str]]:
+    """Fingerprint only the GraphQL that codegen sees, not the code around it."""
+    names = [name.encode("utf-8") for name in config.validation.call_names]
+    # Skip parsing Python files that cannot contain a document call.
+    candidates = [
+        path
+        for path, data in contents.items()
+        if path.suffix.lower() != ".py" or any(name in data for name in names)
+    ]
+    extraction = extract_documents(
+        config.config_dir,
+        candidates,
+        source_name=source.name,
+        call_names=config.validation.call_names,
+        fail_on_warnings=config.validation.fail_on_warnings,
+    )
+    # A file that cannot be extracted counts as a whole, so its error is not
+    # hidden behind an "unchanged" result.
+    broken = {d.file for d in extraction.diagnostics if d.severity == "error"}
+    entries = [
+        [document.display_file, hash_artifact(document.text.encode("utf-8"))]
+        for document in extraction.documents
+        if document.display_file not in broken
+    ]
+    whole = {
+        path: data
+        for path, data in contents.items()
+        if display_path(config.config_dir, path) in broken
+    }
+    return [*entries, *_hash_files(config, whole)]
 
 
 def compute_inputs_hash(
@@ -63,16 +110,29 @@ def compute_inputs_hash(
     sdl_hash: str,
     documents: Sequence[Path],
 ) -> str:
-    entries = sorted(
-        [display_path(config.config_dir, doc), hash_artifact(Path(doc).read_bytes())]
-        for doc in documents
-    )
+    """Hash everything the source's generated artifacts depend on.
+
+    Codegen depends on the extracted operations; a custom command may read
+    anything, so for it whole files count. An SDL-only source uses no documents.
+    """
+    uses_documents = source.codegen is not None or source.custom is not None
+    contents = _read_documents(documents) if uses_documents else {}
     material = {
         "version": INPUTS_HASH_VERSION,
         "sdlHash": sdl_hash,
-        "documents": entries,
+        "operations": (
+            _hash_operations(config, source, contents)
+            if source.codegen is not None
+            else None
+        ),
+        "files": _hash_files(config, contents) if source.custom is not None else None,
         "codegen": (
-            {"path": source.codegen.path, "scalars": source.codegen.scalars}
+            {
+                "path": source.codegen.path,
+                "scalars": source.codegen.scalars,
+                "minPython": list(config.min_python),
+                "callNames": sorted(config.validation.call_names),
+            }
             if source.codegen is not None
             else None
         ),

@@ -94,7 +94,8 @@ separate `sdl-bridge-consumer` distribution; that packaging was not adopted.
   regenerate from the local snapshot when one changes. A document that fails
   validation is logged and watching continues.
 - **Deliberate JS divergences:** documents are watched for `custom` outputs too,
-  not only `codegen`, because the Python `inputsHash` covers documents for both.
+  not only `codegen`, because the Python `inputsHash` covers documents for both: the extracted
+  operations for `codegen`, and whole files for `custom`.
   An SSE stream silent for 60 s (four producer heartbeats) is treated as dead and
   reconnected. `watchfiles` can drop a change made shortly after its loop resumes
   from a previous change, so each watcher re-checks once on its next idle tick
