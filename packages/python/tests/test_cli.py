@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 from conftest import make_runner
 
@@ -162,11 +163,93 @@ def test_pyproject_config_provides_target_and_snapshot(project) -> None:
     config = load_project_config()
     assert config.target == target
     assert config.resolved_source_id() == "billing-api"
-    assert config.snapshot_path == "schema.graphql"
+    assert config.snapshot_path == str(snapshot.resolve())
 
     result = runner.invoke(cli, ["check"])
 
     assert result.exit_code == 0, result.stderr
+
+
+def test_config_paths_resolve_against_the_pyproject_directory(
+    project, monkeypatch, tmp_path
+) -> None:
+    project.write_pyproject(
+        f"""
+        [tool.sdl_bridge]
+        target = "app:schema"
+        snapshot_path = "schema.graphql"
+        env_file = ".env.dev"
+        watch_paths = ["app", "{tmp_path.as_posix()}/abs"]
+        pythonpath = [".", "~/lib"]
+        """
+    )
+    monkeypatch.setenv("HOME", "/home/someone")
+    monkeypatch.setenv("USERPROFILE", "/home/someone")
+    nested = project.root / "nested"
+    nested.mkdir()
+    monkeypatch.chdir(nested)
+    root = project.root.resolve()
+
+    config = load_project_config()
+    assert config.snapshot_path == str(root / "schema.graphql")
+    assert config.env_file == str(root / ".env.dev")
+    assert config.watch_paths == [str(root / "app"), str(Path(f"{tmp_path}/abs"))]
+    assert config.pythonpath == [str(root), str(Path("/home/someone/lib"))]
+
+    # Command line values stay relative to the current directory.
+    config = load_project_config(overrides={"env_file": ".env", "watch_paths": ["src"]})
+    assert config.env_file == ".env"
+    assert config.watch_paths == ["src"]
+
+
+def test_defaults_refer_to_the_configured_project(project, monkeypatch) -> None:
+    nested = project.root / "nested"
+    nested.mkdir()
+    monkeypatch.chdir(nested)
+    project.write_pyproject("[tool.sdl_bridge]\ntarget = 'app:schema'\n")
+    config = load_project_config()
+    assert config.watch_paths == [str(project.root.resolve())]
+    assert config.resolved_source_id() == project.root.name
+    # A pyproject.toml that does not configure sdl-bridge has no say in this.
+    project.write_pyproject("[project]\nname = 'monorepo'\n")
+    assert load_project_config().watch_paths == ["."]
+
+
+def test_check_works_from_a_subdirectory(project, monkeypatch) -> None:
+    target = project.write_module(BASIC_SCHEMA)
+    (project.root / "schema.graphql").write_text(
+        "type Query {\n  hello: String\n}\n", encoding="utf-8"
+    )
+    project.write_pyproject(
+        f"""
+        [tool.sdl_bridge]
+        target = "{target}"
+        adapter = "graphql_core"
+        snapshot_path = "schema.graphql"
+        pythonpath = ["."]
+        """
+    )
+    nested = project.root / "nested"
+    nested.mkdir()
+    monkeypatch.chdir(nested)
+    result = make_runner().invoke(cli, ["check"])
+    assert result.exit_code == 0, result.stderr
+
+
+def test_drift_message_shows_the_configured_snapshot_path(project) -> None:
+    target = project.write_module(BASIC_SCHEMA)
+    (project.root / "schema.graphql").write_text("type Query { old: Int }\n", encoding="utf-8")
+    project.write_pyproject(
+        f"""
+        [tool.sdl_bridge]
+        target = "{target}"
+        snapshot_path = "schema.graphql"
+        """
+    )
+    result = make_runner().invoke(cli, ["check"])
+    assert result.exit_code == 2
+    assert "--- schema.graphql\n" in result.stdout
+    assert "drift detected against schema.graphql." in result.stderr
 
 
 def test_cli_target_and_flags_override_config(project) -> None:

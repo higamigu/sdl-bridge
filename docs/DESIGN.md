@@ -333,7 +333,11 @@ worker_timeout_s = 15.0
 debounce_ms = 250
 ```
 
-CLI flags always override `[tool.sdl_bridge]` values.
+CLI flags always override `[tool.sdl_bridge]` values. Relative `watch_paths`,
+`snapshot_path`, `env_file`, `pythonpath` and `ignore_globs` refer to the
+directory of `pyproject.toml`; paths in CLI flags refer to the current directory.
+`ignore_globs` never match directories above the project. For a watched directory
+outside the project, they refer to that directory.
 
 ### 4.4 Subprocess Worker IPC Contract (`sdl_bridge.worker`)
 
