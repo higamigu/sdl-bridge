@@ -662,19 +662,57 @@ function collectFragmentDefinitions(
   return fragments;
 }
 
-function referencedFragmentNames(templates: readonly PluckedTemplate[]): Set<string> {
+function spreadNames(node: DefinitionNode): Set<string> {
   const names = new Set<string>();
-  const pattern = /\.\.\.\s*([_A-Za-z][_0-9A-Za-z]*)/g;
-  for (const template of templates) {
-    const body = maskGraphQLCommentsAndStrings(template.body);
-    for (const match of body.matchAll(pattern)) {
-      const name = match[1];
-      if (name !== undefined) {
-        names.add(name);
+  visit(node, {
+    FragmentSpread(spread) {
+      names.add(spread.name.value);
+    },
+  });
+  return names;
+}
+
+/** Fragment names spread anywhere in a template that cannot be parsed. */
+function rawSpreadNames(template: PluckedTemplate): string[] {
+  const body = maskGraphQLCommentsAndStrings(template.body);
+  return Array.from(
+    body.matchAll(/\.\.\.\s*(?!on\b)([_A-Za-z][_0-9A-Za-z]*)/g),
+    (match) => match[1] ?? "",
+  );
+}
+
+/**
+ * Names of the fragments that an operation reaches, directly or through other
+ * fragments. Every spread in a dynamic template counts as reached, because its
+ * operations cannot be parsed.
+ */
+function reachableFragmentNames(
+  templates: readonly PluckedTemplate[],
+  documents: readonly ParsedDocument[],
+  fragments: ReadonlyMap<string, FragmentEntry>,
+): Set<string> {
+  const reached = new Set<string>();
+  const queue = templates
+    .filter((template) => template.dynamic)
+    .flatMap(rawSpreadNames);
+  for (const document of documents) {
+    for (const definition of document.definitions) {
+      if (definition.kind === Kind.OPERATION_DEFINITION) {
+        queue.push(...spreadNames(definition));
       }
     }
   }
-  return names;
+  for (let name = queue.pop(); name !== undefined; name = queue.pop()) {
+    if (reached.has(name)) {
+      continue;
+    }
+    reached.add(name);
+    const entry = fragments.get(name);
+    if (entry !== undefined) {
+      queue.push(...spreadNames(entry.definition));
+    }
+  }
+  return reached;
 }
 
 function documentWithTransitiveFragments(
@@ -698,13 +736,7 @@ function documentWithTransitiveFragments(
     if (definition === undefined) {
       break;
     }
-    const spreads = new Set<string>();
-    visit(definition, {
-      FragmentSpread(node) {
-        spreads.add(node.name.value);
-      },
-    });
-    for (const name of spreads) {
+    for (const name of spreadNames(definition)) {
       if (included.has(name)) {
         continue;
       }
@@ -1001,14 +1033,15 @@ function unusedFragmentDiagnostics(
   if (policy.noUnusedFragments === "off") {
     return [];
   }
-  const referenced = referencedFragmentNames(templates);
+  const fragments = collectFragmentDefinitions(documents);
+  const reached = reachableFragmentNames(templates, documents, fragments);
   const severity = policySeverity(
     policy.noUnusedFragments,
     policy.failOnWarnings,
   );
   const diagnostics: Diagnostic[] = [];
-  for (const [name, entry] of collectFragmentDefinitions(documents)) {
-    if (referenced.has(name)) {
+  for (const [name, entry] of fragments) {
+    if (reached.has(name)) {
       continue;
     }
     const location = locationForNode(entry.template, entry.definition.name);

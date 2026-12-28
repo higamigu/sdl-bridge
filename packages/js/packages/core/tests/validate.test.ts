@@ -934,6 +934,55 @@ describe("validator/validate", () => {
     expect(client?.message).toContain("@clientOnly");
   });
 
+  it("reports fragments that no operation reaches", async () => {
+    await writeSchema();
+    await write(
+      "src/fragments.graphql",
+      [
+        "query Q { user(id: 1) { ...Used } }",
+        "fragment Used on User { ...Deep }",
+        "fragment Deep on User { id }",
+        "fragment Unused on User { ...OnlyInUnused }",
+        "fragment OnlyInUnused on User { id }",
+        "",
+      ].join("\n"),
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/**/*.graphql"])),
+      { configDir: directory },
+    );
+
+    expect(report.diagnostics.map((item) => item.message)).toEqual([
+      'Fragment "Unused" is never used.',
+      'Fragment "OnlyInUnused" is never used.',
+    ]);
+  });
+
+  it("counts every fragment reached from a dynamic template as used", async () => {
+    await writeSchema();
+    await write(
+      "src/dynamic.ts",
+      [
+        "const query = gql`",
+        "  query Q { user(id: ${id}) { ...Used } }",
+        "`;",
+        "const used = gql`fragment Used on User { ...Deep }`;",
+        "const deep = gql`fragment Deep on User { id }`;",
+        "",
+      ].join("\n"),
+    );
+
+    const report = await validate(
+      configFor(sourceConfig(["src/dynamic.ts"])),
+      { configDir: directory },
+    );
+
+    expect(report.diagnostics.map((item) => item.code)).toEqual([
+      "DYNAMIC_INTERPOLATION",
+    ]);
+  });
+
   it("defaults noUnusedFragments to a warning (SB-07)", async () => {
     await writeSchema();
     await write(
