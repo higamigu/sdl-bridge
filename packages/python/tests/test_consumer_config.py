@@ -102,6 +102,35 @@ def test_documents_may_be_empty(consumer_project):
     assert load_consumer_config().sources["upstream"].documents == ()
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://",
+        "http:///schema",
+        "http://:8080",
+        "https://not a url",
+        "http://host/a\\tb",
+        "http://host:port",
+        "http://host:99999",
+        "http://[::1",
+        "ftp://host",
+        "host:4099",
+    ],
+)
+def test_invalid_http_urls_are_rejected(consumer_project, url):
+    consumer_project.write_pyproject(MINIMAL.replace("http://127.0.0.1:4099", url))
+    with pytest.raises(ConfigError, match=r"source\.url must be"):
+        load_consumer_config()
+
+
+@pytest.mark.parametrize(
+    "url", ["HTTPS://example.com", "http://[::1]:4099/v1", "http://user:pw@host/a?b=c"]
+)
+def test_valid_http_urls_are_accepted(consumer_project, url):
+    consumer_project.write_pyproject(MINIMAL.replace("http://127.0.0.1:4099", url))
+    assert load_consumer_config().sources["upstream"].source.url == url
+
+
 def test_unknown_key_in_source_is_error(consumer_project):
     consumer_project.write_pyproject(
         MINIMAL.replace('documents = ["app/**/*.py"]', 'documnets = ["app/**/*.py"]')
