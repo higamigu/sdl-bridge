@@ -27,7 +27,12 @@ def hash_bytes(data: bytes) -> str:
 
 
 def hash_artifact(data: bytes) -> str:
-    """SHA-256 of *data* with CRLF normalized to LF (as JS ``hashArtifactBytes``)."""
+    """SHA-256 of *data* with CRLF normalized to LF (as JS ``hashArtifactBytes``).
+
+    Binary data, recognized by a NUL byte, is hashed as is.
+    """
+    if b"\x00" in data:
+        return hash_bytes(data)
     return hash_bytes(data.replace(b"\r\n", b"\n"))
 
 

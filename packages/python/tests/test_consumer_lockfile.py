@@ -198,6 +198,11 @@ def test_hash_artifact_normalizes_crlf() -> None:
     assert hash_artifact(b"a\r\nb\n") == hash_artifact(b"a\nb\n") == hash_bytes(b"a\nb\n")
 
 
+def test_hash_artifact_hashes_binary_data_as_is() -> None:
+    binary = b"\x00\x01\r\n\x02"
+    assert hash_artifact(binary) == hash_bytes(binary)
+
+
 def test_stale_lock_is_reclaimed(tmp_path: Path) -> None:
     path = tmp_path / "l.json"
     lock = _lock_path(path)
