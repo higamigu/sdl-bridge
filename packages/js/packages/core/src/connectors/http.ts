@@ -407,7 +407,6 @@ export class HttpConnector {
       );
     }
     const etag = response.headers.get("etag") ?? undefined;
-    this.lastEtag = etag ?? null;
     const sourceId = response.headers.get("x-sdl-source-id") ?? undefined;
     return {
       kind: "sdl",
@@ -498,7 +497,10 @@ export class HttpConnector {
     if (this.options.onSchema !== undefined) {
       await this.options.onSchema(outcome.payload, reason);
     }
+    // Commit both only after the pipeline accepted the schema. Remembering the
+    // ETag of a failed update would turn every retry into a 304.
     this.lastHash = outcome.payload.hash;
+    this.lastEtag = outcome.payload.etag ?? null;
   }
 
   private async streamLoop(): Promise<void> {
@@ -640,10 +642,10 @@ export class HttpConnector {
       try {
         for (;;) {
           const { done, value } = await reader.read();
-          if (done) {
-            break;
-          }
-          const messages = parser.push(decoder.decode(value, { stream: true }));
+          // A server may close right after its last event, without the blank line.
+          const messages = done
+            ? [...parser.push(decoder.decode()), ...parser.flush()]
+            : parser.push(decoder.decode(value, { stream: true }));
           for (const message of messages) {
             if (await this.handleSseMessage(message)) {
               connected = true;
@@ -651,6 +653,9 @@ export class HttpConnector {
             if (!this.running) {
               return connected;
             }
+          }
+          if (done) {
+            break;
           }
         }
       } finally {
