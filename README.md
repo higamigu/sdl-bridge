@@ -307,7 +307,7 @@ export default defineConfig({
 
 | Option | Default | Description |
 |---|---|---|
-| `rules.noUnusedFragments` | `"warn"` | `off`, `warn`, or `error` for fragments no operation references. |
+| `rules.noUnusedFragments` | `"warn"` | `off`, `warn`, or `error` for fragments no operation reaches, directly or through other fragments. |
 | `rules.loneAnonymousOperation` | `"error"` | Rejects an anonymous operation that shares a document with other operations. Each tagged template is still validated as its own document. |
 | `rules.uniqueOperationNames` | `"error"` | Rejects duplicate operation names across all inspected documents. |
 | `requireNamedOperations` | `false` | When `true`, every operation must have a name. Enable this when codegen requires named operations everywhere. |
