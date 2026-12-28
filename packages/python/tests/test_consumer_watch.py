@@ -11,6 +11,7 @@ from pathlib import Path
 import graphql
 import pytest
 import uvicorn
+import watchfiles
 from conftest import make_runner
 from graphql import build_schema
 from sdl_bridge.canonical import canonicalize_schema
@@ -30,6 +31,7 @@ from sdl_bridge.consumer.watch import (
     HttpWatcher,
     document_roots,
     run_watch,
+    watchers_for_paths,
 )
 from sdl_bridge.errors import ConfigError
 from sdl_bridge.server import create_app
@@ -437,6 +439,88 @@ def test_watch_regenerates_codegen_when_documents_change(consumer_project):
 
     entry = read_lockfile(config.lockfile)["up"]
     assert "app/gen/up_types.py" in entry.artifacts
+
+
+def documents_watcher(project, documents: str, outputs: str):
+    project.write("up.graphql", SDL_V1.decode())
+    project.write_pyproject(
+        f"""
+        [tool.sdl_bridge.sources.up]
+        source = {{ type = "file", path = "up.graphql" }}
+        documents = [{documents}]
+        outputs = {{ {outputs} }}
+        """
+    )
+    config = load_consumer_config()
+    [watcher] = ConsumerWatch(config)._document_watchers(config.sources["up"])
+    root = project.root.resolve()
+    return lambda path: watcher._filter(watchfiles.Change.modified, str(root / path))
+
+
+def test_watch_accepts_uppercase_document_extensions(consumer_project):
+    accepts = documents_watcher(
+        consumer_project, '"app/**/*"', 'codegen = { path = "app/gen/up.py" }'
+    )
+    assert accepts("app/QUERY.GRAPHQL") and accepts("app/Q.GQL") and accepts("app/X.PY")
+    assert not accepts("app/data.json")
+    assert not accepts("app/gen/up.py")
+
+
+def test_watch_accepts_any_matching_document_for_custom_hooks(consumer_project):
+    accepts = documents_watcher(
+        consumer_project,
+        '"inputs/**/*.{json,yaml}", "*.txt"',
+        'custom = { command = "true", outputs = ["inputs/out.json"] }',
+    )
+    assert accepts("inputs/a.json") and accepts("inputs/x/y/a.yaml") and accepts("n.txt")
+    # Other files must not start the hook: it could write them itself, in a loop.
+    assert not accepts("inputs/a.log")
+    assert not accepts("inputs/.a.json.x1.tmp")
+    assert not accepts("inputs/.hidden/a.json")
+    assert not accepts("inputs/out.json")
+    assert not accepts("x/n.txt")
+
+
+def test_watch_ignores_the_same_directories_as_discovery(consumer_project):
+    accepts = documents_watcher(
+        consumer_project, '"**/*.graphql"', 'codegen = { path = "gen/up.py" }'
+    )
+    assert accepts("dist/q.graphql") and accepts(".idea/q.graphql")
+    for name in (".venv", "__pycache__", ".git", "node_modules"):
+        assert not accepts(f"app/{name}/q.graphql")
+
+
+def test_watch_only_ignores_directories_below_the_watched_root(tmp_path):
+    root = (tmp_path / "node_modules/pkg").resolve()
+    (root / "src").mkdir(parents=True)
+    schema = root / "schema.graphql"
+    schema.write_bytes(SDL_V1)
+    [files, directories] = watchers_for_paths(
+        "up", [schema, root / "src"], stop=threading.Event(), on_change=lambda: None
+    )
+    modified = watchfiles.Change.modified
+    assert files._filter(modified, str(schema))
+    assert directories._filter(modified, str(root / "src/a.py"))
+    assert not directories._filter(modified, str(root / "src/.mypy_cache/a.json"))
+
+
+def test_watch_reruns_custom_hook_when_a_json_document_changes(consumer_project):
+    consumer_project.write("up.graphql", SDL_V1.decode())
+    consumer_project.write("inputs/data.json", "1\n")
+    consumer_project.write_pyproject(
+        """
+        [tool.sdl_bridge.sources.up]
+        source = { type = "file", path = "up.graphql" }
+        documents = ["inputs/**/*.json"]
+        outputs = { custom = { command = "cp inputs/data.json out.json", outputs = ["out.json"] } }
+        """
+    )
+    out = consumer_project.root / "out.json"
+    with watching(load_consumer_config()) as session:
+        wait_for(lambda: read_or_none(out) == b"1\n")
+        wait_for(lambda: all(w.ready.is_set() for w in session.workers))
+        consumer_project.write("inputs/data.json", "2\n")
+        wait_for(lambda: read_or_none(out) == b"2\n")
 
 
 def test_watch_document_change_on_crlf_checkout_keeps_the_schema_hash(
