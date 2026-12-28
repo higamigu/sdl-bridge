@@ -75,6 +75,11 @@ def test_min_python_defaults_to_floor(consumer_project):
     assert load_consumer_config().min_python == (3, 10)
 
 
+def test_documents_may_be_empty(consumer_project):
+    consumer_project.write_pyproject(MINIMAL.replace('["app/**/*.py"]', "[]"))
+    assert load_consumer_config().sources["upstream"].documents == ()
+
+
 def test_unknown_key_in_source_is_error(consumer_project):
     consumer_project.write_pyproject(
         MINIMAL.replace('documents = ["app/**/*.py"]', 'documnets = ["app/**/*.py"]')
@@ -87,7 +92,7 @@ def test_unknown_key_in_source_is_error(consumer_project):
     ("bad", "message"),
     [
         ("missing documents", "missing required key 'documents'"),
-        ("empty documents", "documents must be a list of non-empty strings"),
+        ("blank document", "documents must be a list of non-empty strings"),
         ("no outputs", "must define at least one of sdl, codegen or custom"),
         ("stale_policy = 'sometimes'", "stale_policy must be one of"),
         ("source type 'ftp'", "type must be one of 'http', 'file' or 'command'"),
@@ -97,8 +102,8 @@ def test_unknown_key_in_source_is_error(consumer_project):
 def test_invalid_configs_rejected(consumer_project, bad, message):
     text = {
         "missing documents": MINIMAL.replace('documents = ["app/**/*.py"]\n', ""),
-        "empty documents": MINIMAL.replace(
-            'documents = ["app/**/*.py"]', "documents = []"
+        "blank document": MINIMAL.replace(
+            'documents = ["app/**/*.py"]', 'documents = [""]'
         ),
         "no outputs": MINIMAL.replace(
             'sdl = { path = "app/clients/upstream/schema.graphql" }', ""

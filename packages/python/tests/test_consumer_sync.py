@@ -497,3 +497,19 @@ def test_sync_discovers_documents_once_per_source(
     )
     [outcome] = sync_sources(config, environ={})
     assert outcome.status == "updated" and calls == ["d"]
+
+
+def test_a_custom_only_source_needs_no_documents(consumer_project):
+    consumer_project.write("up.graphql", "type Query { ping: String }\n")
+    consumer_project.write_pyproject(
+        """
+        [tool.sdl_bridge.sources.up]
+        source = { type = "file", path = "up.graphql" }
+        documents = []
+        outputs = { custom = { command = "cp up.graphql out.graphql", outputs = ["out.graphql"] } }
+        """
+    )
+    config = load_consumer_config()
+    assert [o.status for o in sync_sources(config)] == ["updated"]
+    assert [o.status for o in sync_sources(config)] == ["unchanged"]
+    assert run_check(config, artifacts=True).exit_code == 0
