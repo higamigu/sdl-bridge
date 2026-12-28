@@ -75,6 +75,28 @@ def test_min_python_defaults_to_floor(consumer_project):
     assert load_consumer_config().min_python == (3, 10)
 
 
+@pytest.mark.parametrize(
+    ("specifier", "expected"),
+    [
+        (">=3.11", (3, 11)),
+        (">= 3.12.4", (3, 12)),
+        ("~=3.12", (3, 12)),
+        ("~=3.12.1", (3, 12)),
+        ("==3.12.*", (3, 12)),
+        ("===3.12.1", (3, 12)),
+        (">=4.0", (4, 0)),
+        (">3.12", (3, 12)),  # 3.12.1 is allowed
+        ("<4,>=3.11", (3, 11)),
+        (">=3.10,==3.12.*", (3, 12)),
+        ("!=3.12.*,<=3.13,<3.14", (3, 10)),
+        ("", (3, 10)),
+    ],
+)
+def test_min_python_is_the_lowest_version_allowed(consumer_project, specifier, expected):
+    consumer_project.write_pyproject(MINIMAL.replace(">=3.11", specifier))
+    assert load_consumer_config().min_python == expected
+
+
 def test_documents_may_be_empty(consumer_project):
     consumer_project.write_pyproject(MINIMAL.replace('["app/**/*.py"]', "[]"))
     assert load_consumer_config().sources["upstream"].documents == ()
