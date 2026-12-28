@@ -4,10 +4,11 @@
     "core": {
       "sdlHash": "a10893dec2223699d24a7296f6768e2d4e6bec0a2dd5e6016a0a77969487e3fa",
       "sdlPath": "src/graphql/core.schema.graphql",
-      "updatedAt": "2026-12-09T11:25:23.866Z",
+      "updatedAt": "2026-12-28T16:30:52.863Z",
       "artifacts": {
         "src/graphql/core.schema.graphql": "a10893dec2223699d24a7296f6768e2d4e6bec0a2dd5e6016a0a77969487e3fa"
-      }
+      },
+      "inputsHash": "a12dd0ccd685e18a78977f72ba22a8db7ab95166960eaa166041a9480d71e3c9"
     }
   }
 }
