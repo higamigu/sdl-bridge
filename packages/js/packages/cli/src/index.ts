@@ -15,7 +15,6 @@ import {
   type LogLevel,
   type LogSink,
   type Logger,
-  type SourceSyncResult,
   type StalePolicy,
 } from "@sdl-bridge/core";
 import { formatReport, OUTPUT_FORMATS, type OutputFormat } from "./formatters.js";
@@ -69,17 +68,6 @@ function createCliLogger(io: CliIO, level: string | undefined): Logger {
     error: (message) => stderr(`${message}\n`),
   };
   return createLogger((level ?? "info") as LogLevel, sink);
-}
-
-function describeResult(result: NonNullable<SourceSyncResult["result"]>): string {
-  switch (result.status) {
-    case "written":
-      return `wrote ${result.sdlPath} (${result.hash.slice(0, 12)})`;
-    case "unchanged":
-      return `up to date (${result.hash.slice(0, 12)})`;
-    case "coalesced":
-      return "coalesced";
-  }
 }
 
 function errorMessage(error: unknown): string {
@@ -156,18 +144,15 @@ export async function runSyncCommand(
       ci: options.ci ?? false,
       force: options.force ?? false,
     });
-    let failures = 0;
-    for (const result of results) {
-      if (result.ok && result.result !== undefined) {
-        logger.info(`[${result.source}] ${describeResult(result.result)}`);
-      } else {
-        failures += 1;
-        logger.error(
-          `[${result.source}] ${result.error === undefined ? "sync failed" : result.error.message}`,
-        );
+    // The coordinator already logs written snapshots and failures.
+    for (const { source, result } of results) {
+      if (result?.status === "unchanged") {
+        logger.info(`[${source}] up to date (${result.hash.slice(0, 12)})`);
+      } else if (result?.status === "coalesced") {
+        logger.info(`[${source}] coalesced`);
       }
     }
-    return failures === 0 ? 0 : 1;
+    return results.every((result) => result.ok) ? 0 : 1;
   } catch (error) {
     logger.error(`sdl-bridge sync: ${errorMessage(error)}`);
     return error instanceof ConfigError ? 5 : 1;

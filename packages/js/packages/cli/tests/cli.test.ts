@@ -85,6 +85,30 @@ describe("sdl-bridge CLI", () => {
     expect(lockfile.sources.a?.sdlHash).toBe(hashBytes("type Query { a: Boolean }\n"));
   });
 
+  it("prints one line per source for each sync result", async () => {
+    const sdl = "type Query { a: Boolean }\n";
+    await fs.writeFile(path.join(directory, "a.graphql"), sdl);
+    await writeConfig({
+      sources: {
+        a: fileSource("a.graphql", "generated/a.graphql"),
+        broken: fileSource("missing.graphql", "generated/broken.graphql"),
+      },
+    });
+    const hash = hashBytes(sdl).slice(0, 12);
+
+    const first = captureIo();
+    expect(await runCli(["sync", "--config", configPath], first.io)).toBe(1);
+    expect(first.stdout()).toBe(`[a] wrote generated/a.graphql (${hash})\n`);
+    expect(first.stderr()).toMatch(/^\[broken\] sync failed: .*missing\.graphql.*\n$/);
+
+    const second = captureIo();
+    expect(
+      await runCli(["sync", "--config", configPath, "--source", "a"], second.io),
+    ).toBe(0);
+    expect(second.stdout()).toBe(`[a] up to date (${hash})\n`);
+    expect(second.stderr()).toBe("");
+  });
+
   it("filters with repeatable --source flags", async () => {
     await fs.writeFile(path.join(directory, "a.graphql"), "type Query { a: Boolean }\n");
     await fs.writeFile(path.join(directory, "b.graphql"), "type Query { b: Boolean }\n");
