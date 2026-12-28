@@ -101,7 +101,7 @@ class FakeUpstream:
         self.schema_hash_header: str | None = None
         self.events_enabled: bool = False
         self.requests: list[dict[str, Any]] = []
-        self._streams: list[queue.Queue[tuple[str, dict[str, Any]] | None]] = []
+        self._streams: list[queue.Queue[tuple[str, dict[str, Any]] | bytes | None]] = []
         self._streams_lock = threading.Lock()
         self._stopped = False
         outer = self
@@ -122,7 +122,9 @@ class FakeUpstream:
                     self.wfile.write(body)
 
             def _stream_events(self, digest: str) -> None:
-                inbox: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+                inbox: queue.Queue[tuple[str, dict[str, Any]] | bytes | None] = (
+                    queue.Queue()
+                )
                 inbox.put(("connected", {"sourceId": "upstream", "hash": digest}))
                 with outer._streams_lock:
                     outer._streams.append(inbox)
@@ -138,10 +140,10 @@ class FakeUpstream:
                             continue
                         if item is None:
                             return
-                        event, data = item
-                        self.wfile.write(
-                            f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
-                        )
+                        if not isinstance(item, bytes):
+                            event, data = item
+                            item = f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+                        self.wfile.write(item)
                         self.wfile.flush()
                 except OSError:
                     pass
@@ -214,6 +216,12 @@ class FakeUpstream:
         with self._streams_lock:
             for inbox in self._streams:
                 inbox.put((event, data))
+
+    def push_raw(self, data: bytes) -> None:
+        """Write *data* to every stream as is, without SSE framing."""
+        with self._streams_lock:
+            for inbox in self._streams:
+                inbox.put(data)
 
     def close_streams(self) -> None:
         with self._streams_lock:

@@ -243,6 +243,52 @@ def test_http_watcher_prefers_last_server_etag(fake_upstream):
     assert unchanged == [payload.hash] and len(received) == 1
 
 
+def test_http_watcher_retries_schema_whose_pipeline_failed(fake_upstream):
+    from sdl_bridge.consumer.config import HttpEndpoint
+
+    v1 = fake_upstream.set_sdl(SDL_V1)
+    attempts = []
+
+    def on_schema(payload, reason):
+        attempts.append(payload.hash)
+        if len(attempts) == 2:
+            raise RuntimeError("transient codegen failure")
+
+    watcher = HttpWatcher(
+        "up",
+        HttpEndpoint(url=fake_upstream.url, headers={}, timeout_ms=None),
+        stop=threading.Event(),
+        environ={},
+        initial_hash=None,
+        on_schema=on_schema,
+        on_unchanged=lambda digest, reason: True,
+    )
+    watcher.refresh("initial")
+    v2 = fake_upstream.set_sdl(SDL_V2)
+    with pytest.raises(RuntimeError, match="transient"):
+        watcher.refresh("poll")
+    assert watcher.last_hash == v1
+
+    watcher.refresh("poll")
+
+    assert attempts == [v1, v2, v2]
+    assert watcher.last_hash == v2
+
+
+def test_watch_handles_final_event_without_trailing_blank_line(
+    consumer_project, fake_upstream, caplog
+):
+    fake_upstream.set_sdl(SDL_V1)
+    fake_upstream.events_enabled = True
+    config = http_project(consumer_project, fake_upstream.url)
+
+    with caplog.at_level(logging.WARNING, logger="sdl_bridge.consumer"), watching(config):
+        wait_for(lambda: fake_upstream.stream_count == 1)
+        fake_upstream.push_raw(b'event: schema_error\ndata: {"message": "last words"}')
+        fake_upstream.close_streams()
+        wait_for(lambda: "backend schema error: last words" in caplog.text)
+
+
 def test_watch_unset_header_variable_is_a_config_error(consumer_project, fake_upstream):
     config = http_project(
         consumer_project,

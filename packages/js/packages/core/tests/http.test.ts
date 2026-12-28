@@ -338,4 +338,74 @@ describe("HttpConnector", () => {
     expect(updates[1]).toBe(hashBytes(V2));
     expect(server.requests).toContain("/");
   });
+
+  it("retries a schema whose pipeline failed instead of trusting the next 304", async () => {
+    let currentSdl = V1;
+    const server = await startHttpServer((req, res) => {
+      const etag = etagFor(currentSdl);
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, { ETag: etag }).end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain", ETag: etag });
+      res.end(currentSdl);
+    });
+    cleanups.push(server.close);
+
+    const attempts: string[] = [];
+    const connector = new HttpConnector({
+      url: `${server.url}/schema.graphql`,
+      pollIntervalMs: 20,
+      timeoutMs: 1_000,
+      onSchema: (payload) => {
+        attempts.push(payload.hash);
+        if (attempts.length === 2) {
+          throw new Error("transient codegen failure");
+        }
+      },
+      onUnchanged: () => true,
+    });
+    cleanups.push(() => connector.stop());
+
+    await connector.start();
+    currentSdl = V2;
+    await waitFor(() => connector.lastProcessedHash === hashBytes(V2), {
+      message: "expected the failed schema to be retried",
+    });
+    expect(attempts).toEqual([hashBytes(V1), hashBytes(V2), hashBytes(V2)]);
+  });
+
+  it("handles a final SSE event that is not followed by a blank line", async () => {
+    let streams = 0;
+    const server = await startHttpServer((req, res) => {
+      if (req.url === "/v1/events") {
+        streams += 1;
+        res.writeHead(200, sseHeaders());
+        if (streams === 1) {
+          res.end('event: schema_error\ndata: {"message":"last words"}');
+        } else {
+          res.flushHeaders();
+        }
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain", ETag: etagFor(V1) });
+      res.end(V1);
+    });
+    cleanups.push(server.close);
+
+    const schemaErrors: string[] = [];
+    const connector = new HttpConnector({
+      url: server.url,
+      timeoutMs: 1_000,
+      backoff: { baseMs: 5, factor: 1, capMs: 10, jitterRatio: 0 },
+      onSchemaError: (event) => {
+        schemaErrors.push(event.message);
+      },
+    });
+    cleanups.push(() => connector.stop());
+
+    await connector.start();
+    await waitFor(() => streams >= 2);
+    expect(schemaErrors).toEqual(["last words"]);
+  });
 });

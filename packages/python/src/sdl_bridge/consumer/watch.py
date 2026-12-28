@@ -211,7 +211,6 @@ class HttpWatcher(_Worker):
             if result.etag is not None:
                 self._last_etag = result.etag
             return _Unchanged(conditional)
-        self._last_etag = result.etag
         return result.payload
 
     def refresh(
@@ -234,7 +233,9 @@ class HttpWatcher(_Worker):
             return
         self._on_schema(outcome, reason)
         # Only after the pipeline accepted it, so a failed write is retried.
+        # Remembering the ETag of a failed update would turn every retry into a 304.
         self._last_hash = outcome.hash
+        self._last_etag = outcome.etag
 
     def run(self) -> None:
         try:
@@ -331,13 +332,18 @@ class HttpWatcher(_Worker):
                     raise ConnectorError(
                         f"Event stream from {self.endpoint.url} failed: {exc}"
                     ) from exc
+                messages = parser.push(decoder.decode(chunk, final=not chunk))
                 if not chunk:
-                    break
-                for message in parser.push(decoder.decode(chunk)):
+                    # A server may close right after its last event, without the
+                    # blank line. stop() also ends the stream; ignore that tail.
+                    messages += [] if self.stopped else parser.flush()
+                for message in messages:
                     if self._handle(message):
                         connected = True
                     if self.stopped:
                         return connected
+                if not chunk:
+                    break
             return connected
         finally:
             with self._response_lock:
