@@ -448,3 +448,111 @@ def test_fragment_cycle_terminates_and_merges_both_fragments():
 def test_unknown_fragment_spread_is_ignored():
     text = gen("type Query { a: Int! }", "query Q { a ...Missing }").text
     assert block(text, "QResult") == 'QResult = TypedDict("QResult", {\n    "a": int,\n})'
+
+
+KEYWORD_SDL = """
+enum class { A B }
+input from { x: String! y: class }
+type Query { check(arg: from): class }
+"""
+
+
+@pytest.mark.parametrize("min_python", [(3, 10), (3, 11)])
+def test_keyword_type_names_get_an_underscore(min_python):
+    if min_python > sys.version_info[:2]:
+        pytest.skip("generated module needs a newer Python")
+    text = gen(KEYWORD_SDL, "query Q($arg: from) { check(arg: $arg) }", min_python=min_python).text
+    namespace: dict = {}
+    exec(compile(text, "gen.py", "exec"), namespace)
+    assert 'class_ = Literal["A", "B"]' in text
+    assert '"from_ | None"' in text
+    assert '"check": "class_ | None"' in text
+    assert set(namespace["from_"].__annotations__) == {"x", "y"}
+
+
+def test_type_named_like_a_builtin_used_by_the_module_gets_an_underscore():
+    sdl = "enum list { A }\ntype Query { e: list names: [String!]! }"
+    text = gen(sdl, "query Q { e names }").text
+    assert 'list_ = Literal["A"]' in text
+    assert '"e": "list_ | None"' in text
+    assert '"names": list[str]' in text
+
+
+def test_escaped_keyword_name_collision_raises():
+    sdl = "enum class { A }\nenum class_ { B }\ntype Query { a: class b: class_ }"
+    with pytest.raises(CodegenError, match="'class_'"):
+        gen(sdl, "query Q { a b }")
+
+
+USER_SDL = "type User { id: ID! email: String! } type Query { user: User! }"
+
+
+@pytest.mark.parametrize(
+    ("selection", "user", "id_", "email"),
+    [
+        # `user` is always there, but `email` only with $a.
+        ("user { id } user @include(if: $a) { email }", True, True, False),
+        ("user { id } ... @include(if: $a) { user { email } }", True, True, False),
+        ("user { id } user @include(if: $a) { id email }", True, True, False),
+        # If `user` is there, so is everything selected under the same condition.
+        ("user @include(if: $a) { id email }", False, True, True),
+        ("user @include(if: $a) { id } user @include(if: $a) { email }", False, True, True),
+        ("user @include(if: $a) { id email @include(if: $a) }", False, True, True),
+        # `user` may be there because of either condition.
+        ("user @include(if: $a) { id } user @include(if: $b) { email }", False, False, False),
+        ("user @include(if: $a) { id } user @include(if: $b) { id email }", False, True, False),
+        ("user @include(if: $a) { id } user @skip(if: $a) { email }", False, False, False),
+        # A stricter condition on the child.
+        ("user @include(if: $a) { id email @include(if: $b) }", False, True, False),
+    ],
+)
+def test_merged_conditional_selections(selection, user, id_, email):
+    text = gen(USER_SDL, f"query Q($a: Boolean!, $b: Boolean!) {{ {selection} }}").text
+    assert ('"user": "QResult_user"' in text) is user
+    nested = block(text, "QResult_user")
+    assert ('"id": str' in nested, '"email": str' in nested) == (id_, email)
+    assert '"id": ' in nested and '"email": ' in nested
+
+
+def test_conditions_carry_over_to_deeper_levels():
+    sdl = "type A { b: B! } type B { c: Int! d: Int! } type Query { a: A! }"
+    op = "query Q($x: Boolean!) { a { b { c } } a @include(if: $x) { b { d } } }"
+    nested = block(gen(sdl, op).text, "QResult_a_b")
+    assert '"c": int,' in nested
+    assert '"d": NotRequired[int],' in nested
+
+
+def generate_from(*texts: str):
+    return generate_types(
+        build_schema(USER_SDL),
+        [doc(text, f"{name}.graphql") for name, text in zip("abc", texts)],
+        source_name="upstream",
+        scalars={},
+        min_python=(3, 11),
+    )
+
+
+def test_identical_duplicate_operations_are_generated_once():
+    one = generate_from("query Dup { user { ...F } } fragment F on User { id }")
+    two = generate_from(
+        "query Dup { user { ...F } } fragment F on User { id }",
+        "# comment\nquery Dup {\n  user { ...F }\n}\nfragment F on User { id }\n"
+        "fragment Unused on User { email }",
+    )
+    assert two == one
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        "\nquery Dup { user { email } }",
+        "\nquery Dup { user { ...F } } fragment F on User { email }",
+    ],
+)
+def test_conflicting_duplicate_operations_name_both_places(second):
+    first = "query Dup { user { ...F } } fragment F on User { id }"
+    with pytest.raises(CodegenError) as error:
+        generate_from(first, second)
+    message = str(error.value)
+    assert '"Dup"' in message
+    assert "a.graphql:1" in message and "b.graphql:2" in message
