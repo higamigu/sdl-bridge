@@ -1,6 +1,6 @@
 """Isolated subprocess worker and supervisor-side IPC client.
 
-Every reload runs in a fresh interpreter (``python -m sdl_bridge.worker``) so
+Every reload runs in a fresh interpreter (see ``_BOOTSTRAP``) so
 framework registries and transitive imports can never go stale. Extraction
 results cross the process boundary as exactly one JSON object on stdout; all
 user ``print()``/logging output is redirected to stderr.
@@ -188,19 +188,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0 if envelope.get("ok") else 1
 
 
-def _worker_env(pythonpath: Sequence[str] | None) -> dict[str, str]:
-    env = os.environ.copy()
-
-    # Make a source checkout importable even when the worker is spawned by tests
-    # or by a CLI that is not installed into the active environment.
-    package_src = str(Path(__file__).resolve().parent.parent)
-    paths = [str(Path(entry).expanduser().resolve()) for entry in (pythonpath or [])]
-    paths.append(package_src)
-    existing = env.get("PYTHONPATH")
-    if existing:
-        paths.append(existing)
-    env["PYTHONPATH"] = os.pathsep.join(paths)
-    return env
+# ``python -m sdl_bridge.worker`` would search the current directory first, so a
+# user package named e.g. ``graphql`` would replace the worker's own dependency.
+# Import the worker before the current directory is searched, then restore the
+# order that user code expects. The package itself is loaded from its known
+# location, so that a source checkout works without being installed.
+_BOOTSTRAP = """\
+import os, sys
+user_path = [os.getcwd() if entry == "" else entry for entry in sys.path]
+own_path = [entry for entry in sys.path if entry != ""]
+sys.path[:] = [{package_src!r}]
+import sdl_bridge
+sys.path[:] = own_path
+from sdl_bridge.worker import main
+sys.path[:] = user_path
+raise SystemExit(main())
+"""
 
 
 def _parse_envelope(stdout: str) -> dict | None:
@@ -243,8 +246,8 @@ def execute_worker(
 
     command = [
         sys.executable,
-        "-m",
-        "sdl_bridge.worker",
+        "-c",
+        _BOOTSTRAP.format(package_src=str(Path(__file__).resolve().parent.parent)),
         "--target",
         target,
         "--adapter",
@@ -253,7 +256,7 @@ def execute_worker(
     if not sort_schema:
         command.append("--no-sort")
     for entry in pythonpath or ():
-        command.extend(["--pythonpath", str(entry)])
+        command.extend(["--pythonpath", str(Path(entry).expanduser().resolve())])
     if env_file is not None:
         command.extend(["--env-file", str(env_file)])
 
@@ -262,7 +265,6 @@ def execute_worker(
             command,
             capture_output=True,
             timeout=timeout,
-            env=_worker_env(pythonpath),
             cwd=str(cwd) if cwd is not None else None,
             check=False,
         )
@@ -285,11 +287,11 @@ def execute_worker(
     envelope = _parse_envelope(stdout)
 
     if envelope is None:
-        return _error_result(
-            "WorkerProtocolError",
-            f"Worker exited with code {completed.returncode} without a JSON envelope.",
-            stderr,
-        )
+        message = f"Worker exited with code {completed.returncode} without a JSON envelope."
+        if stderr.strip():
+            last_line = stderr.strip().splitlines()[-1].strip()
+            message += f" Last line of its error output: {last_line}"
+        return _error_result("WorkerProtocolError", message, stderr)
 
     if not envelope.get("ok"):
         error = envelope.get("error")
