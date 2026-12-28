@@ -603,6 +603,7 @@ Each source in `config.sources` runs as an isolated worker managed by a central 
 1. **HTTP Connector (`type: "http"`):**
    - **URL normalization:** If `url` ends with `.graphql` / `.gql` or returns `404` on `/v1/events`, treat as a static SDL URL using ETag polling (`pollIntervalMs`, default `5000ms`). Otherwise treat `url` as an `sdl-bridge` server base URL (`${url}/v1/schema.graphql`, `${url}/v1/events`, `${url}/v1/meta`).
    - **Initial fetch:** Sends `GET /v1/schema.graphql` with `If-None-Match: "sha256-<lockfileHash>"`. On `304`, verifies local artifacts exist and match lockfile; if intact, does nothing.
+   - **Timeouts & redirects:** `timeoutMs` covers the whole schema request including the body; for `/v1/events` it covers only opening the stream. When a redirect leaves the origin, `Authorization`, `Cookie`, `Proxy-Authorization` and all configured `headers` are dropped.
    - **SSE subscription:** Opens `GET /v1/events` via streaming `fetch`. Parses SSE frames (`event:`, `data:`).
      - On `schema_updated`: enqueues a sync if `data.hash !== lastProcessedHash`.
      - On `schema_error`: emits structured warning event to logger/bundler without halting other sources or crashing the process.
