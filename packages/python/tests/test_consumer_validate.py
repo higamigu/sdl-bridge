@@ -203,7 +203,7 @@ def test_validate_all_excludes_generated_files(consumer_project):
     consumer_project.write("src/gen/extra.graphql", "query Broken { nope }\n")
     consumer_project.write("src/ok.py", 'gql("query Q { ping }")\n')
     config = load_consumer_config()
-    paths = generated_paths(config, config.sources["up"])
+    paths = generated_paths(config)
     assert (consumer_project.root / "src/gen/up.py").resolve() in paths
     assert (consumer_project.root / "src/gen/extra.graphql").resolve() in paths
     assert (consumer_project.root / "schema/up.graphql").resolve() in paths

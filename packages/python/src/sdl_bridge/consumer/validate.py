@@ -390,13 +390,18 @@ def validate_documents(
     return unique
 
 
-def generated_paths(config: ConsumerConfig, source: SourceConfig) -> set[Path]:
-    """Files this source writes; they are never treated as input documents."""
-    paths = {source.snapshot_path(config.config_dir)}
-    if source.codegen is not None:
-        paths.add(config.config_dir / source.codegen.path)
-    if source.custom is not None:
-        paths.update(config.config_dir / output for output in source.custom.outputs)
+def generated_paths(config: ConsumerConfig) -> set[Path]:
+    """Files written by any configured source; never treated as input documents.
+
+    Sibling outputs count too: a broad glob such as ``src/**/*.py`` also matches them.
+    """
+    paths: set[Path] = set()
+    for source in config.sources.values():
+        paths.add(source.snapshot_path(config.config_dir))
+        if source.codegen is not None:
+            paths.add(config.config_dir / source.codegen.path)
+        if source.custom is not None:
+            paths.update(config.config_dir / output for output in source.custom.outputs)
     # Lexical (no symlink resolution), matching discover_documents.
     return {Path(os.path.abspath(path)) for path in paths}
 
@@ -407,7 +412,7 @@ def validate_source(config: ConsumerConfig, source: SourceConfig) -> SourceRepor
         snapshot, source_name=source.name, config_dir=config.config_dir
     )
     files = discover_documents(
-        config.config_dir, source.documents, generated_paths(config, source)
+        config.config_dir, source.documents, generated_paths(config)
     )
     extraction = extract_documents(
         config.config_dir,
