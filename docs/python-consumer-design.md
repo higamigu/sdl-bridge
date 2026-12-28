@@ -127,6 +127,13 @@ separate `sdl-bridge-consumer` distribution; that packaging was not adopted.
 - Each named operation gets `Variables`, `Result`, and `Response` `TypedDict`s.
   Input objects become `TypedDict`s, enums become `Literal` aliases, and unions
   and interfaces become unions of per-member `TypedDict`s.
+- Enum and input types named like a Python keyword, or like a builtin that the
+  module uses (`str`, `list`), get a trailing underscore: `class` becomes `class_`.
+- A key is optional if `@include` or `@skip` can leave it out while its parent
+  object is present. This also holds for merged selections of the same field.
+- If `unique_operation_names` allows duplicate names, identical operations are
+  generated once. Different operations with the same name are an error, because
+  the generated types are named after the operation.
 - Output is deterministic, uses functional `TypedDict` syntax for keyword and
   `__typename` fields, and adapts optional keys to the project's minimum Python
   version without `typing_extensions`.

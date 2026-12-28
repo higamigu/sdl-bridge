@@ -7,6 +7,7 @@ The generated module imports only from ``typing`` and uses the functional
 
 from __future__ import annotations
 
+import keyword
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from graphql import (
     OperationType,
     SelectionSetNode,
     parse,
+    print_ast,
     type_from_ast,
 )
 from graphql.pyutils import Undefined
@@ -56,6 +58,12 @@ _GRAPHQL_ERROR_FIELDS: list[tuple[str, str, bool, bool]] = [
 _Field = tuple[str, str, bool, bool]
 # (definition text, is a class statement)
 _Block = tuple[str, bool]
+# The @include/@skip directives that must all hold for a selection to apply
+_Conditions = frozenset[str]
+_Selections = list[tuple[SelectionSetNode, _Conditions]]
+
+# Builtins used in type expressions of the generated module
+_USED_BUILTINS = frozenset({"str", "int", "float", "bool", "list", "dict"})
 
 
 @dataclass(frozen=True)
@@ -101,6 +109,7 @@ class _Generator:
 
     def run(self, documents: Sequence[ExtractedDocument]) -> CodegenResult:
         operations: list[tuple[str, OperationDefinitionNode, dict[str, FragmentDefinitionNode]]] = []
+        seen: dict[str, tuple[str, str]] = {}  # operation name -> (content, location)
         for doc in documents:
             ast = parse(doc.text)
             fragments = {
@@ -112,7 +121,19 @@ class _Generator:
                 if definition.name is None:
                     self._skip_anonymous(doc, definition)
                     continue
-                operations.append((definition.name.value, definition, fragments))
+                name = definition.name.value
+                content = _operation_text(definition, fragments)
+                line, _ = _node_position(doc, definition)
+                where = f"{doc.display_file}:{line}"
+                if name not in seen:
+                    seen[name] = (content, where)
+                    operations.append((name, definition, fragments))
+                elif seen[name][0] != content:
+                    raise CodegenError(
+                        f'Operation name "{name}" is used for different operations at '
+                        f"{seen[name][1]} and {where}. Rename one: the generated types "
+                        "are named after the operation."
+                    )
         operations.sort(key=lambda item: item[0])
         self.skipped.sort(key=lambda d: (d.file or "", d.line or 0, d.column or 0))
         self.diagnostics.extend(self.skipped)
@@ -139,7 +160,7 @@ class _Generator:
             input_blocks.extend(self._input_definition(self.inputs[input_name]))
         blocks: list[_Block] = []
         for enum_name in sorted(self.enums):
-            self._claim(enum_name, "an enum type")
+            self._claim(_type_name(enum_name), "an enum type")
             blocks.append((self._enum_definition(self.enums[enum_name]), False))
         blocks.extend(input_blocks)
         blocks.extend(error_blocks)
@@ -198,10 +219,7 @@ class _Generator:
         return frozenset(names)
 
     def _skip_anonymous(self, doc: ExtractedDocument, node: OperationDefinitionNode) -> None:
-        line, column = (doc.line, doc.column)
-        if node.loc is not None:
-            # Not graphql-core's get_location, which miscounts in 3.3.0.
-            line, column = doc.map_location(*offset_position(doc.text, node.loc.start))
+        line, column = _node_position(doc, node)
         self.skipped.append(
             Diagnostic(
                 code="CODEGEN_SKIPPED_OPERATION",
@@ -267,10 +285,10 @@ class _Generator:
             return f"list[{text}]", generated
         if isinstance(type_, GraphQLEnumType):
             self.enums.setdefault(type_.name, type_)
-            return type_.name, True
+            return _type_name(type_.name), True
         if isinstance(type_, GraphQLInputObjectType):
             self.inputs.setdefault(type_.name, type_)
-            return type_.name, True
+            return _type_name(type_.name), True
         if not isinstance(type_, GraphQLScalarType):
             raise CodegenError(f"{type_} is not an input type and cannot be used here")
         return self._scalar_text(type_.name), False
@@ -287,7 +305,7 @@ class _Generator:
             return f"list[{text}]", generated
         if isinstance(type_, GraphQLEnumType):
             self.enums.setdefault(type_.name, type_)
-            return type_.name, True
+            return _type_name(type_.name), True
         if isinstance(type_, GraphQLObjectType):
             return resolve_object(type_), True
         if isinstance(type_, GraphQLScalarType):
@@ -303,10 +321,11 @@ class _Generator:
 
     def _enum_definition(self, enum: GraphQLEnumType) -> str:
         values = ", ".join(f'"{value}"' for value in enum.values)
-        return f"{enum.name} = Literal[{values}]"
+        return f"{_type_name(enum.name)} = Literal[{values}]"
 
     def _input_definition(self, input_type: GraphQLInputObjectType) -> list[_Block]:
-        self._claim(input_type.name, "an input type")
+        name = _type_name(input_type.name)
+        self._claim(name, "an input type")
         fields: list[_Field] = []
         for key, field in input_type.fields.items():
             text, generated = self._input_type(field.type)
@@ -315,7 +334,7 @@ class _Generator:
             )
             optional = has_default or not isinstance(field.type, GraphQLNonNull)
             fields.append((key, text, generated, optional))
-        return self._typed_dict(input_type.name, fields)
+        return self._typed_dict(name, fields)
 
     def _operation(
         self,
@@ -351,7 +370,7 @@ class _Generator:
 
         result_name = f"{name}Result"
         self._claim(result_name, f"operation {name} result")
-        blocks.extend(self._object(result_name, root, [node.selection_set], fragments))
+        blocks.extend(self._object(result_name, root, [(node.selection_set, frozenset())], fragments))
         self._claim(f"{name}Response", f"operation {name} response")
         blocks.extend(
             self._typed_dict(
@@ -368,16 +387,16 @@ class _Generator:
 
     def _collect(
         self,
-        selection_sets: list[SelectionSetNode],
+        selections: _Selections,
         parent: GraphQLObjectType,
         fragments: Mapping[str, FragmentDefinitionNode],
-    ) -> dict[str, tuple[list[FieldNode], bool]]:
+    ) -> dict[str, list[tuple[FieldNode, _Conditions]]]:
         """Group fields selected for ``parent`` by response key.
 
-        Returns key -> (field nodes, optional). A key is optional only when every
-        selection of it sits under ``@include``/``@skip`` (on itself or a fragment).
+        Each field comes with every ``@include``/``@skip`` between the operation
+        root and the field, whether on fields, fragments or itself.
         """
-        grouped: dict[str, tuple[list[FieldNode], bool]] = {}
+        grouped: dict[str, list[tuple[FieldNode, _Conditions]]] = {}
 
         def applies(condition: Any) -> bool:
             if condition is None:
@@ -389,14 +408,14 @@ class _Generator:
                 return True
             return is_abstract_type(cond_type) and self.schema.is_sub_type(cond_type, parent)
 
-        def walk(selection_set: SelectionSetNode, conditional: bool, active: tuple[str, ...]) -> None:
+        def walk(
+            selection_set: SelectionSetNode, conditions: _Conditions, active: tuple[str, ...]
+        ) -> None:
             for selection in selection_set.selections:
-                here = conditional or _is_conditional(selection)
+                here = conditions | _conditions(selection)
                 if isinstance(selection, FieldNode):
                     key = selection.alias.value if selection.alias else selection.name.value
-                    nodes, optional = grouped.get(key, ([], True))
-                    nodes.append(selection)
-                    grouped[key] = (nodes, optional and here)
+                    grouped.setdefault(key, []).append((selection, here))
                 elif isinstance(selection, InlineFragmentNode):
                     if applies(selection.type_condition):
                         walk(selection.selection_set, here, active)
@@ -408,21 +427,26 @@ class _Generator:
                     if applies(fragment.type_condition):
                         walk(fragment.selection_set, here, (*active, name))
 
-        for selection_set in selection_sets:
-            walk(selection_set, False, ())
+        for selection_set, conditions in selections:
+            walk(selection_set, conditions, ())
         return grouped
 
     def _object(
         self,
         name: str,
         parent: GraphQLObjectType,
-        selection_sets: list[SelectionSetNode],
+        selections: _Selections,
         fragments: Mapping[str, FragmentDefinitionNode],
     ) -> list[_Block]:
         blocks: list[_Block] = [("", False)]  # reserved: parent before children
         fields: list[_Field] = []
-        for key, (nodes, optional) in self._collect(selection_sets, parent, fragments).items():
-            field_name = nodes[0].name.value
+        for key, nodes in self._collect(selections, parent, fragments).items():
+            # Any of `selections` can be the reason this object exists. The key is
+            # required if each of them also guarantees a selection of the key.
+            optional = not all(
+                any(needed <= given for _, needed in nodes) for _, given in selections
+            )
+            field_name = nodes[0][0].name.value
             if field_name == "__typename":
                 self._uses_literal = True
                 fields.append((key, f'Literal["{parent.name}"]', False, optional))
@@ -433,7 +457,11 @@ class _Generator:
                     f"Cannot generate types for field {field_name!r} selected on "
                     f"{parent.name} in {name}: introspection fields are not supported"
                 )
-            children = [n.selection_set for n in nodes if n.selection_set is not None]
+            children = [
+                (node.selection_set, conditions)
+                for node, conditions in nodes
+                if node.selection_set is not None
+            ]
 
             def resolve(
                 obj: GraphQLObjectType,
@@ -472,5 +500,42 @@ def _nullable(text: str) -> str:
     return text if "None" in parts else f"{text} | None"
 
 
-def _is_conditional(selection: Any) -> bool:
-    return any(d.name.value in ("include", "skip") for d in selection.directives or ())
+def _type_name(name: str) -> str:
+    """A GraphQL type name as a Python name (``class`` -> ``class_``)."""
+    return f"{name}_" if keyword.iskeyword(name) or name in _USED_BUILTINS else name
+
+
+def _conditions(selection: Any) -> _Conditions:
+    return frozenset(
+        print_ast(directive)
+        for directive in selection.directives or ()
+        if directive.name.value in ("include", "skip")
+    )
+
+
+def _node_position(doc: ExtractedDocument, node: OperationDefinitionNode) -> tuple[int, int]:
+    if node.loc is None:
+        return (doc.line, doc.column)
+    # Not graphql-core's get_location, which miscounts in 3.3.0.
+    return doc.map_location(*offset_position(doc.text, node.loc.start))
+
+
+def _operation_text(
+    operation: OperationDefinitionNode, fragments: Mapping[str, FragmentDefinitionNode]
+) -> str:
+    """The operation and the fragments it uses, without comments and formatting."""
+    used: dict[str, FragmentDefinitionNode] = {}
+
+    def walk(selection_set: SelectionSetNode) -> None:
+        for selection in selection_set.selections:
+            if isinstance(selection, FragmentSpreadNode):
+                name = selection.name.value
+                if name in fragments and name not in used:
+                    used[name] = fragments[name]
+                    walk(fragments[name].selection_set)
+            elif isinstance(selection, (FieldNode, InlineFragmentNode)):
+                if selection.selection_set is not None:
+                    walk(selection.selection_set)
+
+    walk(operation.selection_set)
+    return "\n".join(print_ast(node) for node in (operation, *used.values()))
