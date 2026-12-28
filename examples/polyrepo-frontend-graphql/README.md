@@ -14,20 +14,15 @@ SDL snapshot — no codegen peer dependency is installed or invoked.
 ## Run it from this repository
 
 ```bash
-# 1. Build the local JS workspace once.
-pnpm --dir ../../packages/js install
-pnpm --dir ../../packages/js build
-
-# 2. Start the backend example in another terminal.
+# 1. Start the backend example in another terminal.
 cd ../polyrepo-backend-strawberry
 python -m venv .venv
 .venv/bin/pip install -e "../../packages/python[strawberry]" -e .
 .venv/bin/sdl-bridge serve
 
-# 3. Link the in-repo packages and sync the snapshot.
-#    (Use `pnpm install` instead once @sdl-bridge/* is published.)
+# 2. Install the released packages and sync the snapshot.
 cd ../polyrepo-frontend-graphql
-../scripts/link-local.sh .
+pnpm install
 ./node_modules/.bin/sdl-bridge sync
 ```
 
@@ -42,5 +37,13 @@ Ordinary commits work with the backend stopped: operations are validated against
 the committed snapshot, and `stalePolicy: "if-reachable"` skips the remote probe
 when no dev server is listening.
 
-When `@sdl-bridge/*` packages are published, run `pnpm install` instead of
-`../scripts/link-local.sh`; `package.json` already lists the released versions.
+## Use the packages from this repository
+
+To try local changes to `packages/js`, build them and link them instead of
+running `pnpm install`:
+
+```bash
+pnpm --dir ../../packages/js install
+pnpm --dir ../../packages/js build
+../scripts/link-local.sh .
+```

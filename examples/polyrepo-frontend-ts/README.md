@@ -17,20 +17,15 @@ images, and `git bisect` therefore never need the backend running.
 ## Run it from this repository
 
 ```bash
-# 1. Build the local JS workspace once.
-pnpm --dir ../../packages/js install
-pnpm --dir ../../packages/js build
-
-# 2. Start the backend example in another terminal.
+# 1. Start the backend example in another terminal.
 cd ../polyrepo-backend-strawberry
 python -m venv .venv
 .venv/bin/pip install -e "../../packages/python[strawberry]" -e .
 .venv/bin/sdl-bridge serve
 
-# 3. Link the in-repo packages and sync artifacts.
-#    (Use `pnpm install` instead once @sdl-bridge/* is published.)
+# 2. Install the released packages and sync artifacts.
 cd ../polyrepo-frontend-ts
-../scripts/link-local.sh .
+pnpm install
 ./node_modules/.bin/sdl-bridge sync
 ```
 
@@ -46,5 +41,13 @@ the snapshot and generated TypeScript still match `.sdl-bridge.lock.json`, and
 only then probes the configured stale policy. The backend being offline is
 expected for ordinary polyrepo commits.
 
-When `@sdl-bridge/*` packages are published, run `pnpm install` instead of
-`../scripts/link-local.sh`; `package.json` already lists the released versions.
+## Use the packages from this repository
+
+To try local changes to `packages/js`, build them and link them instead of
+running `pnpm install`:
+
+```bash
+pnpm --dir ../../packages/js install
+pnpm --dir ../../packages/js build
+../scripts/link-local.sh .
+```

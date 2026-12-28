@@ -6,8 +6,7 @@ Three small repositories that demonstrate the polyrepo workflow:
 2. `polyrepo-frontend-ts` — codegen plus typed `.ts`/`.mts`/`.vue` operations.
 3. `polyrepo-frontend-graphql` — raw `.graphql`/`.gql` documents only.
 
-Start the backend first, run `../scripts/link-local.sh .` in a frontend
-(until `@sdl-bridge/*` is published), then run
+Start the backend first, run `pnpm install` in a frontend, then run
 `./node_modules/.bin/sdl-bridge sync`. Frontends commit
 their canonical `.graphql` snapshot, generated artifacts, and
 `.sdl-bridge.lock.json`, so the offline `check` command works afterwards. Each

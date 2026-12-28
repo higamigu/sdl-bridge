@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Link the in-repo @sdl-bridge packages and their dependency tree into an
-# example frontend. Until the packages are published, this is equivalent to a
-# normal `pnpm install` without pulling duplicate copies of `graphql`.
+# example frontend, to try local changes instead of the released packages.
 #
 # Usage (from an example directory): ../scripts/link-local.sh .
 set -euo pipefail
