@@ -317,6 +317,78 @@ describe("BridgeCoordinator", () => {
     }
   }, 30_000);
 
+  it("keeps the schema hash when a document changes on a CRLF checkout", async () => {
+    const sdl = "type Query {\n  hello: String!\n}\n";
+    const etag = `"sha256-${hashBytes(sdl)}"`;
+    const server = await startHttpServer((request, response) => {
+      if (request.headers["if-none-match"] === etag) {
+        response.writeHead(304, { ETag: etag }).end();
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "text/plain", ETag: etag });
+      response.end(sdl);
+    });
+    const queryPath = path.join(directory, "src/query.ts");
+    await fs.mkdir(path.dirname(queryPath), { recursive: true });
+    await fs.writeFile(queryPath, "// first\n");
+
+    const coordinator = coordinatorFor(
+      configFor({
+        core: {
+          source: {
+            type: "http",
+            url: `${server.url}/schema.graphql`,
+            pollIntervalMs: 60_000,
+          },
+          documents: ["src/**/*.ts"],
+          outputs: {
+            sdl: { path: "generated/schema.graphql" },
+            codegen: { generates: { "generated/types.ts": {} } },
+          },
+        },
+      }),
+      {
+        runnerDependencies: {
+          codegen: {
+            importCodegen: async () => ({
+              generate: async () => [
+                {
+                  filename: "generated/types.ts",
+                  content: await fs.readFile(queryPath, "utf8"),
+                },
+              ],
+            }),
+          },
+        },
+      },
+    );
+
+    try {
+      await coordinator.sync();
+      await fs.writeFile(
+        path.join(directory, "generated/schema.graphql"),
+        sdl.replaceAll("\n", "\r\n"),
+      );
+      await coordinator.start();
+      const lockfilePath = path.join(directory, ".sdl-bridge.lock.json");
+      const before = (await readLockfile(lockfilePath)).sources.core;
+
+      await fs.writeFile(queryPath, "// second\n");
+      await waitFor(
+        async () =>
+          (await readLockfile(lockfilePath)).sources.core?.inputsHash !==
+          before?.inputsHash,
+        { timeoutMs: 10_000, message: "document watcher did not regenerate" },
+      );
+      expect((await readLockfile(lockfilePath)).sources.core?.sdlHash).toBe(
+        hashBytes(sdl),
+      );
+    } finally {
+      await coordinator.stop();
+      await server.close();
+    }
+  }, 30_000);
+
   it("regenerates codegen when a file-backed clientSchema changes", async () => {
     const sdl = "type Query {\n  hello: String!\n}\n";
     const hash = hashBytes(sdl);

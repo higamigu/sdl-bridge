@@ -119,6 +119,29 @@ describe("SourceRunner", () => {
     expect(await fs.readFile(sdlPath, "utf8")).toBe("type Query { a: String }\n");
   });
 
+  it("treats a CRLF checkout of the snapshot as unchanged", async () => {
+    const { runner, lockfilePath } = makeRunner(directory);
+    const payload = payloadFor("type Query {\n  a: String\n}\n");
+    await runner.sync(payload);
+
+    const sdlPath = path.join(directory, "generated/schema.graphql");
+    const crlf = "type Query {\r\n  a: String\r\n}\r\n";
+    await fs.writeFile(sdlPath, crlf);
+    const lockBefore = await fs.readFile(lockfilePath, "utf8");
+
+    expect((await runner.sync(payload)).status).toBe("unchanged");
+    expect(await runner.localStateIsCurrent(payload.hash)).toBe(true);
+    expect(await fs.readFile(sdlPath, "utf8")).toBe(crlf);
+    expect(await fs.readFile(lockfilePath, "utf8")).toBe(lockBefore);
+  });
+
+  it("short-circuits when the upstream itself serves CRLF", async () => {
+    const { runner } = makeRunner(directory);
+    const payload = payloadFor("type Query {\r\n  a: String\r\n}\r\n");
+    await runner.sync(payload);
+    expect((await runner.sync(payload)).status).toBe("unchanged");
+  });
+
   it("bypasses the short-circuit when force is set", async () => {
     const { runner } = makeRunner(directory);
     const payload = payloadFor("type Query { a: String }\n");

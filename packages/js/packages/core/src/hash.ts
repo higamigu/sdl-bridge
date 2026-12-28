@@ -67,6 +67,26 @@ export function hashArtifactBytes(bytes: HashableBytes | string): string {
   return hashBytes(buffer.toString("utf8").replaceAll("\r\n", "\n"));
 }
 
+/**
+ * Match an on-disk SDL snapshot against the hash of the bytes it was written
+ * from. Returns those original bytes, undoing a git CRLF checkout if needed, or
+ * null when the content differs. Raw bytes are tried first because an upstream
+ * may itself serve CRLF.
+ */
+export function matchSdlSnapshot(
+  bytes: Uint8Array,
+  sdlHash: string,
+): Uint8Array | null {
+  if (hashBytes(bytes) === sdlHash) {
+    return bytes;
+  }
+  const normalized = Buffer.from(
+    toBuffer(bytes).toString("utf8").replaceAll("\r\n", "\n"),
+    "utf8",
+  );
+  return hashBytes(normalized) === sdlHash ? new Uint8Array(normalized) : null;
+}
+
 /** Hash generated UTF-8 text with CRLF normalized to LF. */
 export function hashArtifactText(text: string): string {
   return hashBytes(text.replaceAll("\r\n", "\n"));

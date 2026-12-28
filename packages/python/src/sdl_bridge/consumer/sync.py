@@ -25,6 +25,7 @@ from .lockfile import (
     LockEntry,
     hash_artifact,
     hash_bytes,
+    match_sdl_snapshot,
     read_lockfile,
     update_source,
 )
@@ -186,8 +187,10 @@ def _fetch(
         return payload
     # A 304 is only possible when a conditional request was sent (sent_hash set).
     disk = _read_optional(snapshot)
-    if disk is not None and hash_bytes(disk) == sent_hash:
-        return SdlPayload(disk, sent_hash)
+    if disk is not None and sent_hash is not None:
+        original = match_sdl_snapshot(disk, sent_hash)
+        if original is not None:
+            return SdlPayload(original, sent_hash)
     refetched = fetch_sdl(endpoint, config.config_dir, environ=environ)
     if refetched is None:
         raise ConnectorError(
@@ -212,7 +215,7 @@ def _is_current(
     ):
         return False
     disk = _read_optional(snapshot)
-    if disk is None or hash_bytes(disk) != sdl_hash:
+    if disk is None or match_sdl_snapshot(disk, sdl_hash) is None:
         return False
     for artifact, expected in entry.artifacts.items():
         data = _read_optional(config.config_dir / artifact)

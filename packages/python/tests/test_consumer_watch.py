@@ -439,6 +439,33 @@ def test_watch_regenerates_codegen_when_documents_change(consumer_project):
     assert "app/gen/up_types.py" in entry.artifacts
 
 
+def test_watch_document_change_on_crlf_checkout_keeps_the_schema_hash(
+    consumer_project, fake_upstream
+):
+    digest = fake_upstream.set_sdl(SDL_V2)
+    consumer_project.write("app/client.py", 'gql("query Ping { ping }")\n')
+    config = http_project(
+        consumer_project,
+        fake_upstream.url,
+        outputs=(
+            'sdl = { path = "schema/up.graphql" }\n'
+            '        codegen = { path = "app/gen/up_types.py" }'
+        ),
+    )
+    sync_sources(config, environ={})
+    snapshot = consumer_project.root / "schema/up.graphql"
+    snapshot.write_bytes(SDL_V2.replace(b"\n", b"\r\n"))
+    types = consumer_project.root / "app/gen/up_types.py"
+
+    with watching(config, poll_interval_s=30) as session:
+        watchers = [w for w in session.workers if hasattr(w, "ready")]
+        wait_for(lambda: all(w.ready.is_set() for w in watchers))
+        consumer_project.write("app/more.py", 'gql("query Pong { pong }")\n')
+        wait_for(lambda: b"PongResult" in (read_or_none(types) or b""))
+
+    assert read_lockfile(config.lockfile)["up"].sdl_hash == digest
+
+
 def test_watch_keeps_running_when_a_document_is_invalid(consumer_project, caplog):
     consumer_project.write("upstream/schema.graphql", SDL_V2.decode())
     consumer_project.write("app/client.py", 'gql("query Ping { ping }")\n')

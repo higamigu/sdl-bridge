@@ -9,6 +9,7 @@ import { CommandConnector, runCommand } from "./connectors/command.js";
 import { DocumentWatcher } from "./connectors/documents.js";
 import { FileConnector, readSdlFile } from "./connectors/file.js";
 import { ConfigError, ConnectorError } from "./errors.js";
+import { matchSdlSnapshot } from "./hash.js";
 import {
   DEFAULT_LOCKFILE_NAME,
   LockfileManager,
@@ -462,6 +463,16 @@ export class BridgeCoordinator {
             `[${sourceName}] document change ignored: local SDL unavailable (${error instanceof Error ? error.message : String(error)})`,
           );
           return;
+        }
+        // On a CRLF checkout, keep the upstream's hash instead of recording the
+        // hash of the converted bytes.
+        const entry = await this.lockfile.getSource(sourceName);
+        const original =
+          entry === undefined
+            ? null
+            : matchSdlSnapshot(payload.bytes, entry.sdlHash);
+        if (entry !== undefined && original !== null) {
+          payload = { bytes: original, hash: entry.sdlHash };
         }
         this.logger.debug(
           `[${sourceName}] documents changed; regenerating from local SDL`,
