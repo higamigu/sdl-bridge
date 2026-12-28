@@ -9,7 +9,7 @@ import { CommandConnector, runCommand } from "./connectors/command.js";
 import { DocumentWatcher } from "./connectors/documents.js";
 import { FileConnector, readSdlFile } from "./connectors/file.js";
 import { ConfigError, ConnectorError } from "./errors.js";
-import { matchSdlSnapshot } from "./hash.js";
+import { matchSdlSnapshot, normalizeLocalSdl } from "./hash.js";
 import {
   DEFAULT_LOCKFILE_NAME,
   LockfileManager,
@@ -229,7 +229,7 @@ export class BridgeCoordinator {
         const payload = await readSdlFile(
           resolveAgainstConfigDir(this.configDir, endpoint.path),
         );
-        return runner.sync(payload, { force: options.force });
+        return runner.sync(normalizeLocalSdl(payload.bytes), { force: options.force });
       }
       case "command": {
         const result = await runCommand({
@@ -240,10 +240,7 @@ export class BridgeCoordinator {
           ),
           timeoutMs: this.commandTimeoutMs,
         });
-        return runner.sync(
-          { bytes: result.bytes, hash: result.hash },
-          { force: options.force },
-        );
+        return runner.sync(normalizeLocalSdl(result.bytes), { force: options.force });
       }
     }
   }

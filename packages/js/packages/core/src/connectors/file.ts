@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { watch, type FSWatcher } from "chokidar";
-import { hashBytes } from "../hash.js";
+import { hashBytes, normalizeLocalSdl } from "../hash.js";
 import type { Logger } from "../logger.js";
 import type { SchemaPayload, SchemaUpdateReason } from "./http.js";
 
@@ -44,7 +44,7 @@ export class FileConnector {
   }
 
   async readOnce(): Promise<SchemaPayload> {
-    return readSdlFile(this.filePath);
+    return normalizeLocalSdl((await readSdlFile(this.filePath)).bytes);
   }
 
   async start(): Promise<void> {

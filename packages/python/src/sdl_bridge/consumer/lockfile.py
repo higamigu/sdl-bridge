@@ -36,13 +36,23 @@ def hash_artifact(data: bytes) -> str:
     return hash_bytes(data.replace(b"\r\n", b"\n"))
 
 
+def normalize_local_sdl(data: bytes) -> bytes:
+    """SDL from a local file or command, with CRLF converted to LF.
+
+    Its hash must not depend on how git or the operating system writes line
+    endings. SDL received over HTTP is never converted: its hash has to match the
+    one of the server.
+    """
+    return data.replace(b"\r\n", b"\n")
+
+
 def match_sdl_snapshot(data: bytes, sdl_hash: str) -> bytes | None:
     """The bytes an on-disk SDL snapshot was written from, or ``None`` if it differs.
 
     Undoes a git CRLF checkout. Raw bytes are tried first because an upstream may
     itself serve CRLF.
     """
-    for candidate in (data, data.replace(b"\r\n", b"\n")):
+    for candidate in (data, normalize_local_sdl(data)):
         if hash_bytes(candidate) == sdl_hash:
             return candidate
     return None

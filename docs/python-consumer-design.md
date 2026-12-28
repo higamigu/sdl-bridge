@@ -52,7 +52,8 @@ external generators.
   validation still works when credentials are absent.
 - `file` sources read a local SDL path. `command` sources run a configured
   command and capture stdout as SDL bytes; optional `watch_paths` re-run it
-  during `watch`.
+  during `watch`. Both convert CRLF to LF, so the hash does not depend on git
+  settings or the operating system.
 - Paths resolve relative to the directory containing `pyproject.toml`.
 - Configured `command` sources and `custom` output hooks execute through a
   shell, matching JS, and treat command configuration as trusted project code.

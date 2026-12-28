@@ -15,7 +15,12 @@ import type {
   SourceEndpoint,
   StalePolicy,
 } from "./config.js";
-import { hashArtifactBytes, isSha256Hex } from "./hash.js";
+import {
+  hashArtifactBytes,
+  isSha256Hex,
+  matchSdlSnapshot,
+  normalizeLocalSdl,
+} from "./hash.js";
 import {
   DEFAULT_LOCKFILE_NAME,
   resolveAgainstConfigDir,
@@ -415,6 +420,16 @@ async function probeHttpEndpoint(
   return { reachable: false, error: schemaResult.error };
 }
 
+/**
+ * The hash `sync` would record for SDL from a file or command. If the lockfile
+ * has the hash of the unconverted CRLF bytes, that is not drift either.
+ */
+function localSdlHash(bytes: Uint8Array, expectedHash: string | null): string {
+  return expectedHash !== null && matchSdlSnapshot(bytes, expectedHash) !== null
+    ? expectedHash
+    : normalizeLocalSdl(bytes).hash;
+}
+
 async function probeEndpoint(
   endpoint: SourceEndpoint,
   configDir: string,
@@ -435,7 +450,7 @@ async function probeEndpoint(
         const payload = await readSdlFile(
           resolveAgainstConfigDir(configDir, endpoint.path),
         );
-        return { reachable: true, hash: payload.hash };
+        return { reachable: true, hash: localSdlHash(payload.bytes, expectedHash) };
       } catch (error) {
         return { reachable: false, error: errorMessage(error) };
       }
@@ -447,7 +462,7 @@ async function probeEndpoint(
           cwd: resolveAgainstConfigDir(configDir, endpoint.cwd ?? "."),
           timeoutMs: options.timeoutMs ?? 30_000,
         });
-        return { reachable: true, hash: result.hash };
+        return { reachable: true, hash: localSdlHash(result.bytes, expectedHash) };
       } catch (error) {
         return { reachable: false, error: errorMessage(error) };
       }

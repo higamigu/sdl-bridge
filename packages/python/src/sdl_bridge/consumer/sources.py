@@ -22,7 +22,7 @@ from .config import (
     HttpEndpoint,
     resolve_headers,
 )
-from .lockfile import hash_bytes
+from .lockfile import hash_bytes, match_sdl_snapshot, normalize_local_sdl
 
 logger = logging.getLogger("sdl_bridge.consumer")
 
@@ -255,18 +255,17 @@ def open_event_stream(
     return response
 
 
-def _read_file(endpoint: FileEndpoint, config_dir: Path) -> SdlPayload:
+def _read_file(endpoint: FileEndpoint, config_dir: Path) -> bytes:
     path = _resolve(config_dir, endpoint.path)
     try:
-        data = path.read_bytes()
+        return path.read_bytes()
     except OSError as exc:
         raise ConnectorError(f"Could not read schema file {path}: {exc}") from exc
-    return SdlPayload(data, hash_bytes(data))
 
 
 def _run_command(
     endpoint: CommandEndpoint, config_dir: Path, timeout_s: float
-) -> SdlPayload:
+) -> bytes:
     cwd = _resolve(config_dir, endpoint.cwd or ".")
     try:
         result = run_shell_command(endpoint.cmd, cwd=cwd, timeout_s=timeout_s)
@@ -282,7 +281,17 @@ def _run_command(
             f"Command {endpoint.cmd!r} exited with code {result.returncode}"
             + (f": {stderr}" if stderr else "")
         )
-    return SdlPayload(result.stdout, hash_bytes(result.stdout))
+    return result.stdout
+
+
+def _read_local(
+    endpoint: FileEndpoint | CommandEndpoint, config_dir: Path, timeout_s: float | None
+) -> bytes:
+    if isinstance(endpoint, FileEndpoint):
+        return _read_file(endpoint, config_dir)
+    return _run_command(
+        endpoint, config_dir, COMMAND_TIMEOUT_S if timeout_s is None else timeout_s
+    )
 
 
 def fetch_sdl(
@@ -302,11 +311,8 @@ def fetch_sdl(
                 else DEFAULT_FETCH_TIMEOUT_S
             )
         return _fetch_http(endpoint, environ, timeout_s, if_none_match_hash)
-    if isinstance(endpoint, FileEndpoint):
-        return _read_file(endpoint, config_dir)
-    return _run_command(
-        endpoint, config_dir, COMMAND_TIMEOUT_S if timeout_s is None else timeout_s
-    )
+    data = normalize_local_sdl(_read_local(endpoint, config_dir, timeout_s))
+    return SdlPayload(data, hash_bytes(data))
 
 
 def _fetch_health(
@@ -366,9 +372,10 @@ def probe_source(
             )
         return _probe_http(endpoint, expected_hash, environ, timeout_s)
     try:
-        payload = fetch_sdl(endpoint, config_dir, environ=environ, timeout_s=timeout_s)
+        data = _read_local(endpoint, config_dir, timeout_s)
     except ConnectorError as exc:
         return Probe(reachable=False, error=str(exc))
-    if payload is None:
-        raise ConnectorError("Unexpected empty response while probing a non-HTTP source")
-    return Probe(reachable=True, hash=payload.hash)
+    # A lockfile with the hash of the unconverted CRLF bytes is not drift either.
+    if expected_hash is not None and match_sdl_snapshot(data, expected_hash) is not None:
+        return Probe(reachable=True, hash=expected_hash)
+    return Probe(reachable=True, hash=hash_bytes(normalize_local_sdl(data)))
