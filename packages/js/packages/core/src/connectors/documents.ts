@@ -42,6 +42,8 @@ export interface DocumentWatcherOptions {
   files?: readonly string[];
   /** Absolute paths that must not trigger a regeneration (generated outputs). */
   ignorePaths?: readonly string[];
+  /** Same, for generated files that only a rule identifies. */
+  isIgnored?: (absolutePath: string) => boolean;
   debounceMs?: number;
   logger?: Logger;
   onChange: () => void | Promise<void>;
@@ -183,7 +185,7 @@ export class DocumentWatcher {
     const absolute = path.isAbsolute(candidate)
       ? path.resolve(candidate)
       : path.resolve(this.configDir, candidate);
-    if (this.ignorePaths.has(absolute)) {
+    if (this.ignorePaths.has(absolute) || this.options.isIgnored?.(absolute) === true) {
       return true;
     }
     const relative = path.relative(this.configDir, absolute);

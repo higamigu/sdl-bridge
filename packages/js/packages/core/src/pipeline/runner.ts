@@ -14,7 +14,8 @@ import type { SchemaPayload } from "../connectors/http.js";
 import { resolveClientSchemaPointer } from "../validator/client-schema.js";
 import { runCodegen, type CodegenDependencies } from "./codegen.js";
 import { runCustomHook, type CustomDependencies } from "./custom.js";
-import { computeInputsHash } from "./inputs.js";
+import { recordedOutputs } from "../validator/discover.js";
+import { collectInputs, type CollectedInputs } from "./inputs.js";
 
 export const CACHE_DIRECTORY = "node_modules/.cache/sdl-bridge";
 
@@ -49,6 +50,8 @@ export interface SourceRunnerOptions {
   logger?: Logger;
   validation?: ValidationConfig;
   dependencies?: SourceRunnerDependencies;
+  /** Every configured source, whose outputs are never inputs of this one. */
+  sources?: Readonly<Record<string, SourceConfig>>;
 }
 
 interface QueueJob {
@@ -73,6 +76,9 @@ export class SourceRunner {
   readonly sdlPathRelative: string;
 
   private readonly sourceConfig: SourceConfig;
+  private readonly sources: Readonly<Record<string, SourceConfig>>;
+  /** Never inputs: the lockfile and the cached SDL of every source. */
+  private readonly ignorePaths: readonly string[];
   private readonly configDir: string;
   private readonly lockfile: LockfileManager;
   private readonly logger: Logger | undefined;
@@ -91,6 +97,10 @@ export class SourceRunner {
   constructor(options: SourceRunnerOptions) {
     this.sourceName = options.sourceName;
     this.sourceConfig = options.sourceConfig;
+    this.sources = {
+      ...options.sources,
+      [options.sourceName]: options.sourceConfig,
+    };
     this.configDir = path.resolve(options.configDir);
     this.lockfile = options.lockfile;
     this.logger = options.logger;
@@ -109,12 +119,16 @@ export class SourceRunner {
           ? options.cacheDir
           : path.resolve(this.configDir, options.cacheDir);
 
+    const cachedSdlPath = (sourceName: string): string =>
+      path.join(cacheDirectory, `${encodeURIComponent(sourceName)}.schema.graphql`);
     this.sdlPath = this.tracksSdlOutput
       ? path.resolve(this.configDir, options.sourceConfig.outputs.sdl!.path)
-      : path.join(
-          cacheDirectory,
-          `${encodeURIComponent(options.sourceName)}.schema.graphql`,
-        );
+      : cachedSdlPath(options.sourceName);
+    this.ignorePaths = [
+      this.lockfile.lockfilePath,
+      this.lockfile.lockPath,
+      ...Object.keys(this.sources).map(cachedSdlPath),
+    ];
     this.sdlPathRelative = toPosixRelative(this.configDir, this.sdlPath);
   }
 
@@ -195,11 +209,12 @@ export class SourceRunner {
     const bytes = payload.bytes;
     const hash = hashBytes(bytes);
     const clientSchema = resolveClientSchemaPointer(this.validation, this.configDir);
-    const inputsHash = await this.computeInputsHash(hash, clientSchema);
+    const inputs = await this.collectInputs(hash, clientSchema);
+    const recorded = await this.recordedOutputs(inputs);
 
     if (!force) {
       const entry = await this.lockfile.getSource(this.sourceName);
-      if (await this.entryIsCurrent(entry, hash, inputsHash)) {
+      if (await this.entryIsCurrent(entry, hash, inputs.hash(recorded))) {
         this.logger?.debug(
           `[${this.sourceName}] schema ${hash.slice(0, 12)} unchanged; skipping writes`,
         );
@@ -246,6 +261,7 @@ export class SourceRunner {
         schemaPath: this.sdlPath,
         ...(clientSchema === undefined ? {} : { clientSchema }),
         documents: this.sourceConfig.documents,
+        excludeDocuments: inputs.excludeDocuments(recorded),
         ...(this.logger === undefined ? {} : { logger: this.logger }),
         ...(this.codegenDependencies === undefined
           ? {}
@@ -285,7 +301,8 @@ export class SourceRunner {
       sdlPath: this.sdlPath,
       updatedAt: this.now().toISOString(),
       artifacts,
-      inputsHash,
+      // Files generated just now may have matched the documents before.
+      inputsHash: inputs.hash([...recorded, ...Object.keys(artifacts)]),
     });
     const stored = lockfile.sources[this.sourceName];
 
@@ -311,19 +328,33 @@ export class SourceRunner {
     };
   }
 
-  private async computeInputsHash(
+  private async recordedOutputs(inputs: CollectedInputs): Promise<string[]> {
+    return recordedOutputs(
+      await this.lockfile.read(),
+      Object.keys(this.sources),
+      inputs.outputs,
+      this.configDir,
+    );
+  }
+
+  private async collectInputs(
     sdlHash: string,
     clientSchema: string | undefined = resolveClientSchemaPointer(
       this.validation,
       this.configDir,
     ),
-  ): Promise<string> {
-    return computeInputsHash({
+  ): Promise<CollectedInputs> {
+    const { [this.sourceName]: _own, ...siblings } = this.sources;
+    return collectInputs({
       sourceConfig: this.sourceConfig,
       configDir: this.configDir,
       sdlHash,
       ...(clientSchema === undefined ? {} : { clientSchema }),
-      ignorePaths: [this.lockfile.lockfilePath, this.lockfile.lockPath],
+      ignorePaths: this.ignorePaths,
+      siblingSources: Object.values(siblings),
+      ...(this.codegenDependencies === undefined
+        ? {}
+        : { codegenDependencies: this.codegenDependencies }),
     });
   }
 
@@ -342,7 +373,11 @@ export class SourceRunner {
 
     // Missing inputsHash means the entry predates freshness tracking; do not
     // short-circuit so the new record (and any stale artifacts) are refreshed.
-    const expectedInputsHash = inputsHash ?? (await this.computeInputsHash(hash));
+    let expectedInputsHash = inputsHash;
+    if (expectedInputsHash === undefined) {
+      const inputs = await this.collectInputs(hash);
+      expectedInputsHash = inputs.hash(await this.recordedOutputs(inputs));
+    }
     if (entry.inputsHash !== expectedInputsHash) {
       return false;
     }

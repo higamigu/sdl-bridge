@@ -16,5 +16,6 @@ export * from "./pipeline/inputs.js";
 export * from "./pipeline/runner.js";
 export * from "./validator/client-schema.js";
 export * from "./validator/diagnostics.js";
+export { DISCOVERY_IGNORES, generatedOutputPaths } from "./validator/discover.js";
 export * from "./validator/pluck.js";
 export * from "./validator/validate.js";

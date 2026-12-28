@@ -31,6 +31,7 @@ import {
   type ValidationRulePolicy,
 } from "../config.js";
 import { ConfigError } from "../errors.js";
+import { DEFAULT_LOCKFILE_NAME, readLockfile, type Lockfile } from "../lockfile.js";
 import { CACHE_DIRECTORY } from "../pipeline/runner.js";
 import { isInlineClientSdl } from "./client-schema.js";
 import {
@@ -43,6 +44,7 @@ import {
   type SourceReport,
   type ValidationReport,
 } from "./diagnostics.js";
+import { collectGeneratedOutputs, recordedOutputs } from "./discover.js";
 import {
   pluckDocuments,
   type PluckDiagnostic,
@@ -1054,11 +1056,46 @@ function rawAnonymousOperationDiagnostics(
   return diagnostics;
 }
 
+/**
+ * Generated files that only the lockfile identifies. Offline validation never
+ * loads a codegen configFile, so all artifacts of such sources count.
+ */
+async function recordedGeneratedFiles(
+  config: SdlBridgeConfig,
+  configDir: string,
+): Promise<string[]> {
+  let lockfile: Lockfile;
+  try {
+    lockfile = await readLockfile(
+      path.resolve(configDir, config.lockfile ?? DEFAULT_LOCKFILE_NAME),
+    );
+  } catch {
+    return []; // `check` reports an invalid lockfile.
+  }
+  const sources = Object.entries(config.sources);
+  return recordedOutputs(
+    lockfile,
+    sources.map(([sourceName]) => sourceName),
+    collectGeneratedOutputs(
+      sources.map(([, sourceConfig]) => ({ sourceConfig })),
+      configDir,
+    ),
+    configDir,
+    new Set(
+      sources
+        .filter(([, { outputs }]) => outputs.codegen?.configFile !== undefined)
+        .map(([sourceName]) => sourceName),
+    ),
+  );
+}
+
 async function validateSource(
   sourceName: string,
   sourceConfig: SourceConfig,
   configDir: string,
   validation: SdlBridgeConfig["validation"],
+  sources: SdlBridgeConfig["sources"],
+  recorded: readonly string[],
 ): Promise<SourceReport> {
   const diagnostics: Diagnostic[] = [];
   const sdlPath = resolveSdlPath(sourceName, sourceConfig, configDir);
@@ -1166,7 +1203,7 @@ async function validateSource(
     schema = extended.schema;
   }
 
-  const excludePaths: string[] = [];
+  const excludePaths: string[] = [...recorded];
   if (
     validation?.clientSchema !== undefined &&
     !isInlineClientSdl(validation.clientSchema)
@@ -1176,7 +1213,8 @@ async function validateSource(
 
   const plucked = await pluckDocuments(sourceName, sourceConfig, {
     configDir,
-    ...(excludePaths.length === 0 ? {} : { excludePaths }),
+    excludePaths,
+    siblingSources: Object.values(sources),
     ...(validation?.tagNames === undefined
       ? {}
       : { tagNames: validation.tagNames }),
@@ -1298,6 +1336,7 @@ export async function validate(
     return failureReport(errorMessage(error), { code: "CONFIG_ERROR" });
   }
 
+  const recorded = await recordedGeneratedFiles(config, configDir);
   const sources: Record<string, SourceReport> = {};
   const diagnostics: Diagnostic[] = [];
   for (const [sourceName, sourceConfig] of selected) {
@@ -1308,6 +1347,8 @@ export async function validate(
         sourceConfig,
         configDir,
         config.validation,
+        config.sources,
+        recorded,
       );
     } catch (error) {
       report = {
