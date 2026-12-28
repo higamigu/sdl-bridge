@@ -337,6 +337,67 @@ def test_canonicalize_plain_strawberry_is_unchanged_by_sdl_path() -> None:
     )
 
 
+def test_canonicalize_keeps_framework_directive_arguments() -> None:
+    core = build_schema(
+        """
+        scalar Url @specifiedBy(url: "https://old.example")
+        type Query { hello(a: Int @deprecated(reason: "old")): Url @deprecated(reason: "old") }
+        """
+    )
+    printed = """
+        scalar Url @specifiedBy(url: "https://new.example")
+        type Query { hello(a: Int @deprecated(reason: "new a")): Url @deprecated(reason: "new b") }
+    """
+    sdl = canonicalize_schema(core, sdl=printed).sdl
+    assert '@specifiedBy(url: "https://new.example")' in sdl
+    assert 'a: Int @deprecated(reason: "new a")' in sdl
+    assert 'Url @deprecated(reason: "new b")' in sdl
+    assert "old" not in sdl
+    build_schema(sdl)
+
+
+def test_canonicalize_keeps_repeated_framework_directives() -> None:
+    core = build_schema("type Query { hello: String @deprecated }")
+    printed = """
+        directive @deprecated(reason: String) repeatable on FIELD_DEFINITION
+        type Query { hello: String @deprecated @deprecated }
+    """
+    assert canonicalize_schema(core, sdl=printed).sdl.count("String @deprecated @deprecated") == 1
+
+
+@pytest.mark.parametrize(
+    "printed",
+    [
+        'type Query { a: Int @deprecated(reason: "No longer supported") b: Int @deprecated(reason: "x") }',
+        'type Query { a: Int @deprecated b: Int @deprecated(reason: """x""") }',
+        "type Query { a: Int b: Int }",
+    ],
+)
+def test_canonicalize_ignores_directives_that_only_look_different(printed) -> None:
+    """Such SDL must stay on the core path, so existing hashes do not change."""
+    core = build_schema('"Root" type Query { a: Int @deprecated b: Int @deprecated(reason: "x") }')
+    assert canonicalize_schema(core, sdl=printed) == canonicalize_schema(core)
+
+
+def test_canonicalize_strawberry_deprecations_are_unchanged_by_sdl_path() -> None:
+    strawberry = pytest.importorskip("strawberry")
+
+    def field(reason: str):
+        return strawberry.field(resolver=lambda: 1, deprecation_reason=reason, graphql_type=int)
+
+    @strawberry.type
+    class Query:
+        default = field("No longer supported")
+        empty = field("")
+        special = field('multi\n  line "quoted" \u2603 \\ x ')
+
+    schema = strawberry.Schema(query=Query)
+    assert str(schema).count("@deprecated") == 3
+    assert canonicalize_schema(schema._schema, sdl=str(schema)) == canonicalize_schema(
+        schema._schema
+    )
+
+
 def test_write_atomic_replaces_content_and_leaves_no_temp_file(tmp_path: Path) -> None:
     target = tmp_path / "nested" / "schema.graphql"
 
