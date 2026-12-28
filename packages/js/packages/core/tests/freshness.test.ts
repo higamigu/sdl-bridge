@@ -302,6 +302,55 @@ describe("codegen freshness (SB-05)", () => {
     expect(fake.calls()).toBe(2);
   });
 
+  it("reports recorded artifacts that the config no longer generates", async () => {
+    const fake = fakeCodegen();
+    const lockfilePath = path.join(directory, ".sdl-bridge.lock.json");
+    const source = (outputs: SourceConfig["outputs"]): SourceConfig => ({
+      source: { type: "file", path: "schema.graphql" },
+      documents: [],
+      outputs: { sdl: { path: "generated/schema.graphql" }, ...outputs },
+    });
+    const report = async (sourceConfig: SourceConfig) =>
+      check({
+        config: { stalePolicy: "off", sources: { core: sourceConfig } },
+        configDir: directory,
+        artifacts: true,
+        codegenDependencies: fake.dependencies!.codegen!,
+      });
+    const custom = {
+      command: "node -e \"require('fs').writeFileSync('generated/hook.txt', 'x')\"",
+      outputs: ["./generated/hook.txt"],
+    };
+    const full = source({
+      codegen: { generates: { "generated/a.ts": {}, "generated/b.ts": {} } },
+      custom,
+    });
+    await runnerFor(full, fake.dependencies).sync(payloadFor(SCHEMA));
+    expect((await report(full)).diagnostics).toEqual([]);
+
+    const oneTarget = source({ codegen: { generates: { "generated/a.ts": {} } }, custom });
+    const partial = await report(oneTarget);
+    expect(partial.exitCode).toBe(3);
+    expect(partial.diagnostics).toMatchObject([
+      { code: "STALE_ARTIFACT", severity: "error", file: "generated/b.ts" },
+    ]);
+
+    // Also when codegen or the hook is removed completely.
+    const orphans = (await report(source({}))).diagnostics;
+    expect(orphans.map(({ code, file }) => [code, file])).toEqual([
+      ["STALE_ARTIFACT", "generated/a.ts"],
+      ["STALE_ARTIFACT", "generated/b.ts"],
+      ["STALE_ARTIFACT", "generated/hook.txt"],
+    ]);
+
+    // The hint works: sync drops the old entry.
+    await runnerFor(oneTarget, fake.dependencies).sync(payloadFor(SCHEMA));
+    expect((await report(oneTarget)).diagnostics).toEqual([]);
+    expect(
+      Object.keys((await readLockfile(lockfilePath)).sources.core!.artifacts),
+    ).not.toContain("generated/b.ts");
+  });
+
   it("regenerates a legacy lockfile entry that has no inputsHash", async () => {
     const fake = fakeCodegen();
     const sourceConfig: SourceConfig = {

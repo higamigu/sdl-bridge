@@ -165,6 +165,27 @@ def test_no_lock_entry_stale_check(synced_project):
     assert codes(report) == [("STALE_SOURCE", "error")]
 
 
+@pytest.mark.parametrize(
+    ("policy", "severity", "exit_code"),
+    [("strict", "error", 2), ("if-reachable", "error", 2), ("warn", "warning", 0)],
+)
+def test_missing_lock_entry_is_reported_like_drift(synced_project, policy, severity, exit_code):
+    synced_project.config.lockfile.unlink()
+    report = run_check(synced_project.config, stale_policy=policy)
+    assert codes(report) == [("STALE_SOURCE", severity)]
+    assert report.exit_code == exit_code
+
+
+def test_missing_lock_entry_only_warns_while_the_source_serves_no_sdl(synced_project):
+    # `sync` could not create the entry now, so do not block under if-reachable.
+    synced_project.config.lockfile.unlink()
+    synced_project.upstream.health_status = "error"
+    synced_project.upstream.schema_status = 503
+    report = run_check(synced_project.config, stale_policy="if-reachable")
+    assert ("STALE_SOURCE", "warning") in codes(report)
+    assert report.exit_code == 0
+
+
 def test_unset_header_variable_is_config_error(consumer_project, fake_upstream):
     fake_upstream.sdl = SDL
     consumer_project.write_pyproject(
@@ -405,3 +426,37 @@ def test_ci_flag_probes_the_ci_source(consumer_project, fake_upstream, tmp_path)
     assert run_check(config, stale_policy="strict").diagnostics == []
     report = run_check(config, stale_policy="strict", ci=True)
     assert codes(report) == [("STALE_SOURCE", "error")]
+
+
+def test_recorded_artifacts_that_are_no_longer_generated_are_stale(consumer_project):
+    consumer_project.write("up.graphql", SDL.decode())
+    consumer_project.write("app/client.py", 'gql("query Ping { ping }")\n')
+
+    def configure(*outputs: str):
+        consumer_project.write_pyproject(
+            "[tool.sdl_bridge.sources.up]\n"
+            'source = { type = "file", path = "up.graphql" }\n'
+            'documents = ["app/**/*.py"]\n'
+            "[tool.sdl_bridge.sources.up.outputs]\n"
+            'sdl = { path = "schema/up.graphql" }\n' + "\n".join(outputs)
+        )
+        return load_consumer_config()
+
+    def orphans(config):
+        report = run_check(config, stale_policy="off", artifacts=True)
+        assert {(d.code, d.severity) for d in report.diagnostics} <= {("STALE_ARTIFACT", "error")}
+        return [d.file for d in report.diagnostics], report.exit_code
+
+    custom = 'custom = { command = "echo x > hook.txt", outputs = ["./hook.txt"] }'
+    full = configure('codegen = { path = "gen/old.py" }', custom)
+    sync_sources(full, environ={})
+    assert orphans(full) == ([], 0)
+
+    assert orphans(configure(custom)) == (["gen/old.py"], 3)
+    assert orphans(configure()) == (["gen/old.py", "hook.txt"], 3)
+    moved = configure('codegen = { path = "gen/new.py" }', custom)
+    assert orphans(moved) == (["gen/new.py", "gen/old.py"], 3)
+
+    # The hint works: sync drops the old entry.
+    sync_sources(moved, environ={})
+    assert orphans(moved) == ([], 0)
