@@ -9,6 +9,7 @@ import { gqlPluckFromCodeString } from "@graphql-tools/graphql-tag-pluck";
 import type { SourceConfig } from "../config.js";
 import { toDisplayPath } from "./diagnostics.js";
 import { collectGeneratedOutputs, discoverDocuments } from "./discover.js";
+import { findScriptSpans, type ScriptSpan } from "./vue-sfc.js";
 
 /** Tagged-template identifiers plucked by default. */
 export const DEFAULT_TAG_NAMES = ["gql", "graphql"] as const;
@@ -106,62 +107,6 @@ interface RawTemplate {
   quasiStarts: number[];
   quasiEnds: number[];
   expressions: RawExpression[];
-}
-
-interface ScriptSpan {
-  start: number;
-  end: number;
-  extension: string;
-}
-
-function isScriptExtension(extension: string): boolean {
-  return extension === ".ts" || extension === ".tsx" || extension === ".js" || extension === ".jsx";
-}
-
-function vueScriptExtension(attributes: string): string {
-  const match = /\blang\s*=\s*["']([^"']+)["']/i.exec(attributes);
-  switch (match?.[1]?.toLowerCase()) {
-    case "ts":
-      return ".ts";
-    case "tsx":
-      return ".tsx";
-    case "jsx":
-      return ".jsx";
-    default:
-      return ".js";
-  }
-}
-
-/**
- * Locate `<script>` / `<script setup>` bodies. Their original byte offsets are
- * retained so tag-pluck can be run against a masked copy of the SFC whose line
- * and column layout is byte-identical to the original file.
- */
-function findScriptSpans(code: string): ScriptSpan[] {
-  const spans: ScriptSpan[] = [];
-  const openTag = /<script\b([^>]*)>/gi;
-  for (;;) {
-    const match = openTag.exec(code);
-    if (match === null) {
-      break;
-    }
-    if (match[0].endsWith("/>")) {
-      continue;
-    }
-    const contentStart = match.index + match[0].length;
-    const lower = code.toLowerCase();
-    const closeIndex = lower.indexOf("</script", contentStart);
-    if (closeIndex === -1) {
-      break;
-    }
-    spans.push({
-      start: contentStart,
-      end: closeIndex,
-      extension: vueScriptExtension(match[1] ?? ""),
-    });
-    openTag.lastIndex = closeIndex + "</script".length;
-  }
-  return spans;
 }
 
 /** Replace every non-newline character with a space, preserving all offsets. */
@@ -653,7 +598,7 @@ function buildFileSymbols(
     const masked = maskOutside(code, [span]);
     const symbols = extractFileSymbols(
       masked,
-      `${file}${isScriptExtension(span.extension) ? span.extension : ".js"}`,
+      `${file}${span.extension}`,
       tagNames,
     );
     for (const [name, fragmentName] of symbols.fragments) {
@@ -1029,8 +974,8 @@ async function pluckTaggedCode(
 
 /**
  * Extract raw `.graphql`/`.gql` documents or tagged templates from one file.
- * `.vue` SFCs are supported through a lightweight `<script>`/`<script setup>`
- * extractor that keeps byte offsets identical to the original file.
+ * Each `<script>`/`<script setup>` block of a `.vue` SFC is read from a masked
+ * copy of the file, so line and column positions match the original.
  */
 export async function pluckFile(
   filePath: string,
@@ -1088,7 +1033,7 @@ async function pluckFileWithSymbols(
         file,
         displayFile,
         masked,
-        `${file}${isScriptExtension(span.extension) ? span.extension : ".js"}`,
+        `${file}${span.extension}`,
         tagNames,
         failOnWarnings,
         symbols,
