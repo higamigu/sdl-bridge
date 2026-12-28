@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { atomicWriteFile, readFileIfExists } from "../atomic-fs.js";
 import type { SourceConfig, ValidationConfig } from "../config.js";
 import { PipelineError } from "../errors.js";
-import { hashArtifactBytes, hashBytes } from "../hash.js";
+import { hashArtifactBytes, hashBytes, matchSdlSnapshot } from "../hash.js";
 import {
   resolveLockfilePath,
   toPosixRelative,
@@ -350,7 +350,7 @@ export class SourceRunner {
     // The resolved SDL path is checked even for the cache fallback; only the
     // cache path itself is excluded from the tamper-tracking artifacts map.
     const sdlBytes = await this.readFile(this.sdlPath);
-    if (sdlBytes === null || hashBytes(sdlBytes) !== hash) {
+    if (sdlBytes === null || matchSdlSnapshot(sdlBytes, hash) === null) {
       return false;
     }
 

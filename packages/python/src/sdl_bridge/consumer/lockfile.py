@@ -31,6 +31,18 @@ def hash_artifact(data: bytes) -> str:
     return hash_bytes(data.replace(b"\r\n", b"\n"))
 
 
+def match_sdl_snapshot(data: bytes, sdl_hash: str) -> bytes | None:
+    """The bytes an on-disk SDL snapshot was written from, or ``None`` if it differs.
+
+    Undoes a git CRLF checkout. Raw bytes are tried first because an upstream may
+    itself serve CRLF.
+    """
+    for candidate in (data, data.replace(b"\r\n", b"\n")):
+        if hash_bytes(candidate) == sdl_hash:
+            return candidate
+    return None
+
+
 @dataclass(frozen=True)
 class LockEntry:
     sdl_hash: str

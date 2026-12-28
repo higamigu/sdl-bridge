@@ -34,7 +34,7 @@ from .config import (
     resolve_headers,
 )
 from .documents import expand_braces
-from .lockfile import LockEntry, hash_bytes, read_lockfile
+from .lockfile import LockEntry, hash_bytes, match_sdl_snapshot, read_lockfile
 from .sources import (
     DEFAULT_FETCH_TIMEOUT_S,
     NotEventStreamError,
@@ -683,6 +683,11 @@ class ConsumerWatch:
                     exc,
                 )
                 return
+            # On a CRLF checkout, keep the upstream's hash instead of recording
+            # the hash of the converted bytes.
+            entry = read_lockfile(self.config.lockfile).get(source.name)
+            if entry is not None:
+                data = match_sdl_snapshot(data, entry.sdl_hash) or data
             logger.debug("[%s] documents changed; regenerating from local SDL", source.name)
             self._apply(source, SdlPayload(data, hash_bytes(data)), "event")
 

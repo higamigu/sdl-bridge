@@ -890,7 +890,7 @@ The following refinements were incorporated across `v0.1.x` and `v0.2.0` based o
    - Each lockfile source entry records an optional `inputsHash` covering `sdlHash`, sorted matched document hashes, serialized `outputs.codegen`/`outputs.custom` config, and `configFile` contents.
    - Inline `outputs.codegen` inherits `source.documents` when unset. `watch` watches `source.documents` for codegen sources so operation edits regenerate types even when the backend returns `304`.
    - `sdl-bridge check --artifacts` runs codegen in memory against the local SDL and fails with exit `3` (`STALE_ARTIFACT`) if disk outputs are stale.
-   - Text artifact tamper hashing normalizes `\r\n` to `\n` so Windows `core.autocrlf=true` checkouts do not trigger false `TAMPERED_ARTIFACT` errors.
+   - Text artifact tamper hashing normalizes `\r\n` to `\n` so Windows `core.autocrlf=true` checkouts do not trigger false `TAMPERED_ARTIFACT` errors. `sync` and `watch` accept the same CRLF conversion when comparing the local SDL snapshot with `sdlHash`, so those checkouts stay `unchanged`.
 3. **Static Fragment Resolution & Per-Document Validation:**
    - `pluck.ts` resolves `Identifier` (`const FRAG = gql\`...\``) and `MemberExpression` (`const frags = { basic: gql\`...\` }`) fragment interpolations across same-file and relative-imported modules, with `validation.fragmentAliases` as an explicit fallback.
    - Raw template bodies (including dynamic/skipped templates) are scanned for fragment spreads (`...FragmentName`) and top-level operation/fragment headers (brace-depth aware) so skipped templates never cause false `NoUnusedFragmentsRule` errors or missed duplicate operation names.
