@@ -16,6 +16,8 @@ import {
   resolveAgainstConfigDir,
 } from "./lockfile.js";
 import { createLogger, type LogLevel, type Logger } from "./logger.js";
+import { resolveCodegenDocuments } from "./pipeline/codegen.js";
+import { resolveGeneratedOutputs } from "./pipeline/inputs.js";
 import {
   SourceRunner,
   type SourceRunnerDependencies,
@@ -25,7 +27,7 @@ import {
   isInlineClientSdl,
   resolveClientSchemaPointer,
 } from "./validator/client-schema.js";
-import { generatedOutputPaths } from "./validator/pluck.js";
+import { isGeneratedFile, recordedOutputs } from "./validator/discover.js";
 
 export interface BridgeCoordinatorOptions {
   config: SdlBridgeConfig;
@@ -191,6 +193,7 @@ export class BridgeCoordinator {
     const runner = new SourceRunner({
       sourceName,
       sourceConfig,
+      sources: this.config.sources,
       configDir: this.configDir,
       lockfile: this.lockfile,
       logger: this.logger,
@@ -405,6 +408,24 @@ export class BridgeCoordinator {
     }
   }
 
+  /** Globs of every document the source's codegen or custom hook reads. */
+  private async documentPatterns(sourceConfig: SourceConfig): Promise<string[]> {
+    const codegen = await resolveCodegenDocuments(
+      sourceConfig,
+      this.configDir,
+      this.runnerDependencies?.codegen,
+    );
+    const cwd = path.relative(this.configDir, codegen?.cwd ?? this.configDir);
+    return [
+      ...(codegen?.patternGroups ?? []).flat().map((pattern) =>
+        cwd === "" || pattern.startsWith("!") || path.isAbsolute(pattern)
+          ? pattern
+          : `${cwd}/${pattern}`,
+      ),
+      ...(sourceConfig.outputs.custom === undefined ? [] : sourceConfig.documents),
+    ];
+  }
+
   /**
    * Codegen outputs also depend on source documents. Watch those documents so
    * an operation edit regenerates types immediately, even when the backend
@@ -429,19 +450,26 @@ export class BridgeCoordinator {
       clientSchema === undefined || isInlineClientSdl(clientSchema)
         ? undefined
         : clientSchema;
-    if (sourceConfig.documents.length === 0 && clientSchemaPath === undefined) {
+    const patterns = await this.documentPatterns(sourceConfig);
+    if (patterns.length === 0 && clientSchemaPath === undefined) {
       return;
     }
 
-    const patterns = [...sourceConfig.documents];
-
-    const ignorePaths = new Set<string>([
-      path.resolve(runner.sdlPath),
+    const outputs = await resolveGeneratedOutputs(
+      Object.values(this.config.sources),
+      this.configDir,
+      this.runnerDependencies?.codegen,
+    );
+    const ignorePaths = [
+      runner.sdlPath,
       this.lockfile.lockfilePath,
-    ]);
-    for (const generated of generatedOutputPaths(sourceConfig, this.configDir)) {
-      ignorePaths.add(generated);
-    }
+      ...recordedOutputs(
+        await this.lockfile.read(),
+        Object.keys(this.config.sources),
+        outputs,
+        this.configDir,
+      ),
+    ];
 
     const watcher = new DocumentWatcher({
       configDir: this.configDir,
@@ -449,7 +477,8 @@ export class BridgeCoordinator {
       ...(clientSchemaPath === undefined
         ? {}
         : { files: [clientSchemaPath] }),
-      ignorePaths: [...ignorePaths],
+      ignorePaths,
+      isIgnored: (file) => isGeneratedFile(outputs, file),
       ...(this.fileDebounceMs === undefined
         ? {}
         : { debounceMs: this.fileDebounceMs }),

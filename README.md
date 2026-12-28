@@ -338,9 +338,10 @@ regeneration when the client schema changes.
 `@defer` is a server capability. If your Strawberry backend enables it, keep
 `@defer` in the backend SDL instead of masking it client-side.
 
-`sync` also records an `inputsHash` over documents and codegen configuration, so
+`sync` also records an `inputsHash` over operations and codegen configuration, so
 editing an operation regenerates codegen output even when the backend SDL hash is
-unchanged. Use `check --artifacts` to verify that freshness without writing files.
+unchanged. Edits that do not touch GraphQL do not trigger codegen. Sources with a
+`custom` hook run again after any change to a file matched by `documents`. Use `check --artifacts` to verify that freshness without writing files.
 
 ---
 

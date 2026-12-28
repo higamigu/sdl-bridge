@@ -1,14 +1,22 @@
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
-import fg from "fast-glob";
+import { gqlPluckFromCodeString } from "@graphql-tools/graphql-tag-pluck";
 import type { SourceConfig } from "../config.js";
 import { hashArtifactBytes, hashUtf8 } from "../hash.js";
-import { normalizeToPosix, resolveAgainstConfigDir } from "../lockfile.js";
+import { resolveAgainstConfigDir } from "../lockfile.js";
 import { isInlineClientSdl } from "../validator/client-schema.js";
 import {
-  DISCOVERY_IGNORES,
-  generatedOutputPaths,
-} from "../validator/pluck.js";
+  collectGeneratedOutputs,
+  discoverDocuments,
+  exclusionGlobs,
+  type DiscoveredFile,
+  type GeneratedOutputs,
+} from "../validator/discover.js";
+import {
+  resolveCodegenDocuments,
+  type CodegenDependencies,
+  type CodegenDocuments,
+} from "./codegen.js";
 
 export interface DocumentInput {
   /** POSIX path relative to the config directory. */
@@ -25,6 +33,18 @@ export interface InputsHashOptions {
   clientSchema?: string;
   /** Extra absolute paths that must never count as document inputs. */
   ignorePaths?: readonly string[];
+  /** Other configured sources, whose outputs are not inputs either. */
+  siblingSources?: readonly SourceConfig[];
+  codegenDependencies?: CodegenDependencies;
+}
+
+/** Everything `inputsHash` covers, read once from disk. */
+export interface CollectedInputs {
+  outputs: GeneratedOutputs;
+  /** Negated globs that hide generated files from graphql-codegen. */
+  excludeDocuments(recorded: readonly string[]): string[];
+  /** The hash, leaving out the absolute paths in `recorded`. */
+  hash(recorded?: readonly string[]): string;
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -35,14 +55,38 @@ function errorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+function hasToJson(value: unknown): value is { toJSON(): unknown } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "toJSON" in value &&
+    typeof value.toJSON === "function"
+  );
+}
+
 /**
- * Stable JSON serialization: object keys are sorted recursively so equivalent
- * configs always produce the same bytes. Non-JSON values are stringified.
+ * Stable JSON serialization: object keys, Set members and Map entries are
+ * sorted recursively so equivalent configs always produce the same bytes.
+ * Non-JSON values are stringified.
  */
 export function stableStringify(value: unknown): string {
+  const sortSerialized = (entries: unknown[]): string[] =>
+    entries.map((entry) => JSON.stringify(normalize(entry)) ?? "null").sort();
   const normalize = (entry: unknown): unknown => {
     if (Array.isArray(entry)) {
       return entry.map(normalize);
+    }
+    if (entry instanceof RegExp) {
+      return { $regexp: String(entry) };
+    }
+    if (entry instanceof Set) {
+      return { $set: sortSerialized([...entry]) };
+    }
+    if (entry instanceof Map) {
+      return { $map: sortSerialized([...entry]) };
+    }
+    if (hasToJson(entry)) {
+      return normalize(entry.toJSON()); // Date, URL
     }
     if (typeof entry === "object" && entry !== null) {
       const record = entry as Record<string, unknown>;
@@ -69,6 +113,35 @@ export function stableStringify(value: unknown): string {
   return JSON.stringify(normalize(value)) ?? "null";
 }
 
+async function readIfExists(file: string): Promise<Buffer | null> {
+  try {
+    return await fs.readFile(file);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+type FileInput = DocumentInput & { absolutePath: string };
+
+/** Hash every file, dropping those that vanished or that `fingerprint` skips. */
+async function hashFiles(
+  files: readonly DiscoveredFile[],
+  fingerprint: (file: string, bytes: Buffer) => Promise<string | null> | string,
+): Promise<FileInput[]> {
+  const inputs: FileInput[] = [];
+  for (const file of files) {
+    const bytes = await readIfExists(file.absolutePath);
+    const hash = bytes === null ? null : await fingerprint(file.absolutePath, bytes);
+    if (hash !== null) {
+      inputs.push({ ...file, hash });
+    }
+  }
+  return inputs;
+}
+
 /**
  * Resolve the source's document globs to sorted `{ relative path, content hash }`
  * entries. Generated outputs are excluded, mirroring the plucker's discovery.
@@ -78,56 +151,71 @@ export async function collectDocumentInputs(
   configDir: string,
   ignorePaths: readonly string[] = [],
 ): Promise<DocumentInput[]> {
-  const patterns = sourceConfig.documents
-    .map((pattern) => pattern.replaceAll("\\", "/"))
-    .filter((pattern) => pattern.length > 0);
-  if (patterns.length === 0) {
-    return [];
-  }
-
   const absoluteConfigDir = path.resolve(configDir);
-  const matches = await fg(patterns, {
-    cwd: absoluteConfigDir,
-    absolute: true,
-    onlyFiles: true,
-    unique: true,
-    dot: false,
-    ignore: DISCOVERY_IGNORES,
-  });
-
-  const generated = generatedOutputPaths(sourceConfig, absoluteConfigDir);
+  const outputs = collectGeneratedOutputs([{ sourceConfig }], absoluteConfigDir);
   for (const ignored of ignorePaths) {
-    generated.add(path.resolve(ignored));
+    outputs.paths.add(path.resolve(ignored));
   }
-  const generatedDirs = [...generated].map((entry) =>
-    entry.endsWith(path.sep) ? entry : `${entry}${path.sep}`,
-  );
-  const files = matches
-    .map((match) => path.resolve(match))
-    .filter(
-      (match) =>
-        !generated.has(match) &&
-        !generatedDirs.some((directory) => match.startsWith(directory)),
-    )
-    .sort();
+  const files = await discoverDocuments(sourceConfig.documents, {
+    cwd: absoluteConfigDir,
+    configDir: absoluteConfigDir,
+    outputs,
+  });
+  const inputs = await hashFiles(files, (_file, bytes) => hashArtifactBytes(bytes));
+  return inputs.map(({ path: relativePath, hash }) => ({ path: relativePath, hash }));
+}
 
-  const inputs: DocumentInput[] = [];
-  for (const file of files) {
-    let bytes: Buffer;
-    try {
-      bytes = await fs.readFile(file);
-    } catch (error) {
-      if (errorCode(error) === "ENOENT") {
-        continue;
-      }
-      throw error;
-    }
-    inputs.push({
-      path: normalizeToPosix(path.relative(absoluteConfigDir, file)),
-      hash: hashArtifactBytes(bytes),
-    });
+const CODE_FILE = /\.(?:[cm]?[jt]s|[jt]sx|vue|svelte|astro|gts|gjs)$/i;
+
+/**
+ * Hash only the operations that graphql-codegen extracts from a code file, so
+ * unrelated edits do not count. Null means the file has none. Falls back to the
+ * whole file whenever extraction is not certain to match graphql-codegen.
+ */
+async function operationsHash(
+  file: string,
+  bytes: Buffer,
+  codegen: CodegenDocuments,
+): Promise<string | null> {
+  if (codegen.customLoaders || !CODE_FILE.test(file)) {
+    return hashArtifactBytes(bytes);
   }
-  return inputs;
+  const code = bytes.toString("utf8").replaceAll("\r\n", "\n");
+  // Without custom identifiers, every way to mark an operation contains one of
+  // these words. This avoids parsing most files.
+  const usesDefaults = Object.keys(codegen.pluckConfig).every(
+    (key) => key === "skipIndent",
+  );
+  if (usesDefaults && !/gql|graphql/i.test(code)) {
+    return null;
+  }
+  try {
+    const operations = await gqlPluckFromCodeString(file, code, codegen.pluckConfig);
+    return operations.length === 0
+      ? null
+      : hashUtf8(JSON.stringify(operations.map((operation) => operation.body)));
+  } catch {
+    return hashArtifactBytes(bytes);
+  }
+}
+
+async function collectOperationInputs(
+  codegen: CodegenDocuments,
+  configDir: string,
+  outputs: GeneratedOutputs,
+): Promise<FileInput[]> {
+  const files = new Map<string, DiscoveredFile>();
+  for (const patterns of codegen.patternGroups) {
+    for (const file of await discoverDocuments(patterns, {
+      cwd: codegen.cwd,
+      configDir,
+      outputs,
+    })) {
+      files.set(file.path, file);
+    }
+  }
+  const sorted = [...files.keys()].sort().map((key) => files.get(key)!);
+  return hashFiles(sorted, (file, bytes) => operationsHash(file, bytes, codegen));
 }
 
 async function readConfigFile(
@@ -148,32 +236,46 @@ async function readConfigFile(
   }
 }
 
+/** Outputs of a source and its siblings, resolving codegen configFiles. */
+export async function resolveGeneratedOutputs(
+  sources: readonly SourceConfig[],
+  configDir: string,
+  codegenDependencies?: CodegenDependencies,
+): Promise<GeneratedOutputs> {
+  const views = await Promise.all(
+    sources.map(async (sourceConfig) => {
+      const codegen = await resolveCodegenDocuments(
+        sourceConfig,
+        configDir,
+        codegenDependencies,
+      );
+      return codegen === null
+        ? { sourceConfig }
+        : { sourceConfig, generates: codegen.generates, codegenCwd: codegen.cwd };
+    }),
+  );
+  return collectGeneratedOutputs(views, configDir);
+}
+
 /**
- * Deterministic SHA-256 over everything that determines this source's
- * generated/custom artifacts: the SDL hash, matched document contents, the
- * serialized codegen config (including `configFile` contents), and the custom
- * hook command/outputs. Backward compatible with lockfiles lacking it.
+ * Read everything that determines this source's generated/custom artifacts:
+ * the SDL hash, the documents, the serialized codegen config (including
+ * `configFile` contents), and the custom hook command/outputs.
+ *
+ * Codegen depends on the operations inside its documents. A custom hook may
+ * read the matched files in any way, so for it the whole files count. A source
+ * with neither does not depend on documents at all.
  */
-export async function computeInputsHash(
+export async function collectInputs(
   options: InputsHashOptions,
-): Promise<string> {
+): Promise<CollectedInputs> {
   const configDir = path.resolve(options.configDir);
   const { sourceConfig } = options;
-  const codegen = sourceConfig.outputs.codegen;
-  const custom = sourceConfig.outputs.custom;
-
-  const configFileContents =
-    codegen?.configFile === undefined
-      ? null
-      : await readConfigFile(configDir, codegen.configFile);
+  const { codegen, custom } = sourceConfig.outputs;
 
   const inlineClientSchema =
     options.clientSchema !== undefined &&
     isInlineClientSdl(options.clientSchema);
-  const clientSchemaPath =
-    options.clientSchema === undefined || inlineClientSchema
-      ? undefined
-      : resolveAgainstConfigDir(configDir, options.clientSchema);
   const clientSchemaContents =
     options.clientSchema === undefined
       ? undefined
@@ -181,20 +283,47 @@ export async function computeInputsHash(
         ? options.clientSchema.replaceAll("\r\n", "\n")
         : await readConfigFile(configDir, options.clientSchema);
 
-  const ignorePaths = [
-    ...(options.ignorePaths ?? []),
-    ...(clientSchemaPath === undefined ? [] : [clientSchemaPath]),
-  ];
-  const documents = await collectDocumentInputs(
+  // Without codegen or a custom hook no document is read, so there is no need
+  // to load any codegen configFile.
+  const outputs =
+    codegen === undefined && custom === undefined
+      ? collectGeneratedOutputs([], configDir)
+      : await resolveGeneratedOutputs(
+          [sourceConfig, ...(options.siblingSources ?? [])],
+          configDir,
+          options.codegenDependencies,
+        );
+  for (const ignored of options.ignorePaths ?? []) {
+    outputs.paths.add(path.resolve(ignored));
+  }
+  if (options.clientSchema !== undefined && !inlineClientSchema) {
+    outputs.paths.add(resolveAgainstConfigDir(configDir, options.clientSchema));
+  }
+
+  const codegenDocuments = await resolveCodegenDocuments(
     sourceConfig,
     configDir,
-    ignorePaths,
+    options.codegenDependencies,
   );
+  const operations =
+    codegenDocuments === null
+      ? []
+      : await collectOperationInputs(codegenDocuments, configDir, outputs);
+  const files =
+    custom === undefined
+      ? []
+      : await hashFiles(
+          await discoverDocuments(sourceConfig.documents, {
+            cwd: configDir,
+            configDir,
+            outputs,
+          }),
+          (_file, bytes) => hashArtifactBytes(bytes),
+        );
 
   const material = {
-    version: 1,
+    version: 2,
     sdlHash: options.sdlHash,
-    documents,
     ...(clientSchemaContents === undefined
       ? {}
       : { clientSchema: clientSchemaContents }),
@@ -204,7 +333,10 @@ export async function computeInputsHash(
         : {
             generates: codegen.generates ?? null,
             options: codegen.options ?? null,
-            configFile: configFileContents,
+            configFile:
+              codegen.configFile === undefined
+                ? null
+                : await readConfigFile(configDir, codegen.configFile),
           },
     custom:
       custom === undefined
@@ -216,5 +348,38 @@ export async function computeInputsHash(
           },
   };
 
-  return hashUtf8(stableStringify(material));
+  return {
+    outputs,
+    excludeDocuments: (recorded) =>
+      codegenDocuments === null
+        ? []
+        : exclusionGlobs(
+            { ...outputs, paths: new Set([...outputs.paths, ...recorded]) },
+            codegenDocuments.cwd,
+          ),
+    hash: (recorded = []) => {
+      const excluded = new Set(recorded);
+      const entries = (inputs: readonly FileInput[]): DocumentInput[] =>
+        inputs
+          .filter((input) => !excluded.has(input.absolutePath))
+          .map(({ path: relativePath, hash }) => ({ path: relativePath, hash }));
+      return hashUtf8(
+        stableStringify({
+          ...material,
+          operations: entries(operations),
+          files: entries(files),
+        }),
+      );
+    },
+  };
+}
+
+/**
+ * Deterministic SHA-256 over the inputs described at `collectInputs`. Lockfiles
+ * without it stay valid.
+ */
+export async function computeInputsHash(
+  options: InputsHashOptions,
+): Promise<string> {
+  return (await collectInputs(options)).hash();
 }

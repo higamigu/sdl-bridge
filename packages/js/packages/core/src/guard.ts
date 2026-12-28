@@ -40,9 +40,12 @@ import {
 } from "./validator/validate.js";
 import {
   generateCodegen,
+  resolveCodegenDocuments,
   type CodegenDependencies,
 } from "./pipeline/codegen.js";
+import { resolveGeneratedOutputs } from "./pipeline/inputs.js";
 import { resolveClientSchemaPointer } from "./validator/client-schema.js";
+import { exclusionGlobs, recordedOutputs } from "./validator/discover.js";
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 1500;
 export const DEFAULT_STALE_POLICY: StalePolicy = "if-reachable";
@@ -153,15 +156,17 @@ async function tamperDiagnostics(
  */
 async function artifactFreshnessDiagnostics(
   sourceName: string,
-  sourceConfig: SourceConfig,
+  sources: SdlBridgeConfig["sources"],
   configDir: string,
-  entry: LockfileSourceEntry | undefined,
+  lockfile: Lockfile,
   validation: SdlBridgeConfig["validation"],
   options: {
     codegenDependencies?: CodegenDependencies;
     logger?: Logger;
   },
 ): Promise<Diagnostic[]> {
+  const sourceConfig = sources[sourceName]!;
+  const entry = lockfile.sources[sourceName];
   const codegenConfig = sourceConfig.outputs.codegen;
   if (codegenConfig === undefined) {
     return [];
@@ -178,6 +183,25 @@ async function artifactFreshnessDiagnostics(
 
   let generated;
   try {
+    // Hide the same files from codegen as `sync` does.
+    const outputs = await resolveGeneratedOutputs(
+      Object.values(sources),
+      configDir,
+      options.codegenDependencies,
+    );
+    for (const recorded of recordedOutputs(
+      lockfile,
+      Object.keys(sources),
+      outputs,
+      configDir,
+    )) {
+      outputs.paths.add(recorded);
+    }
+    const documents = await resolveCodegenDocuments(
+      sourceConfig,
+      configDir,
+      options.codegenDependencies,
+    );
     generated = await generateCodegen({
       sourceName,
       configDir,
@@ -185,6 +209,7 @@ async function artifactFreshnessDiagnostics(
       schemaPath: sdlPath,
       ...(clientSchema === undefined ? {} : { clientSchema }),
       documents: sourceConfig.documents,
+      excludeDocuments: exclusionGlobs(outputs, documents?.cwd ?? configDir),
       ...(options.logger === undefined ? {} : { logger: options.logger }),
       ...(options.codegenDependencies === undefined
         ? {}
@@ -596,9 +621,9 @@ export async function check(
       report.diagnostics.push(
         ...(await artifactFreshnessDiagnostics(
           sourceName,
-          sourceConfig,
+          options.config.sources,
           configDir,
-          entry,
+          lockfile,
           options.config.validation,
           {
             ...(options.codegenDependencies === undefined

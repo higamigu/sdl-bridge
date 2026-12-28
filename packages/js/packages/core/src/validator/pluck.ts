@@ -6,9 +6,9 @@ import {
   type ParserPlugin,
 } from "@babel/parser";
 import { gqlPluckFromCodeString } from "@graphql-tools/graphql-tag-pluck";
-import fg from "fast-glob";
 import type { SourceConfig } from "../config.js";
 import { toDisplayPath } from "./diagnostics.js";
+import { collectGeneratedOutputs, discoverDocuments } from "./discover.js";
 
 /** Tagged-template identifiers plucked by default. */
 export const DEFAULT_TAG_NAMES = ["gql", "graphql"] as const;
@@ -27,7 +27,6 @@ const TAGGED_FILE_EXTENSIONS = new Set([
   ".cts",
   ".cjs",
 ]);
-export const DISCOVERY_IGNORES = ["**/node_modules/**", "**/.git/**", "**/dist/**"];
 
 /** A GraphQL document extracted from a host file with exact coordinates. */
 export interface PluckedTemplate {
@@ -81,6 +80,8 @@ export interface PluckDocumentsOptions {
   fragmentAliases?: Record<string, string>;
   /** Additional resolved file paths to exclude from document discovery. */
   excludePaths?: readonly string[];
+  /** Other configured sources, whose outputs are not documents either. */
+  siblingSources?: readonly SourceConfig[];
 }
 
 export interface PluckDocumentsResult extends PluckFileResult {
@@ -1116,33 +1117,6 @@ async function pluckFileWithSymbols(
   );
 }
 
-/** Absolute paths (or glob keys) this source generates and must not treat as input. */
-export function generatedOutputPaths(sourceConfig: SourceConfig, configDir: string): Set<string> {
-  const outputs = new Set<string>();
-  const sdlPath = sourceConfig.outputs.sdl?.path;
-  if (sdlPath !== undefined) {
-    outputs.add(path.resolve(configDir, sdlPath));
-  }
-  const codegen = sourceConfig.outputs.codegen;
-  if (codegen !== undefined) {
-    const codegenCwd =
-      typeof codegen.options?.cwd === "string"
-        ? path.resolve(configDir, codegen.options.cwd)
-        : path.resolve(configDir);
-    for (const generated of Object.keys(codegen.generates ?? {})) {
-      outputs.add(
-        path.isAbsolute(generated)
-          ? path.resolve(generated)
-          : path.resolve(codegenCwd, generated),
-      );
-    }
-  }
-  for (const customOutput of sourceConfig.outputs.custom?.outputs ?? []) {
-    outputs.add(path.resolve(configDir, customOutput));
-  }
-  return outputs;
-}
-
 /**
  * Expand `source.documents` with fast-glob, ignoring dependencies, VCS data,
  * build output, and the source's own generated artifacts.
@@ -1153,37 +1127,22 @@ export async function pluckDocuments(
   options: PluckDocumentsOptions,
 ): Promise<PluckDocumentsResult> {
   const configDir = path.resolve(options.configDir);
-  const patterns = sourceConfig.documents
-    .map((pattern) => pattern.replaceAll("\\", "/"))
-    .filter((pattern) => pattern.length > 0);
-  if (patterns.length === 0) {
-    return { files: [], templates: [], diagnostics: [] };
-  }
-
-  const generated = generatedOutputPaths(sourceConfig, configDir);
-  for (const excluded of options.excludePaths ?? []) {
-    generated.add(path.resolve(configDir, excluded));
-  }
-  const matches = await fg(patterns, {
-    cwd: configDir,
-    absolute: true,
-    onlyFiles: true,
-    unique: true,
-    dot: false,
-    ignore: DISCOVERY_IGNORES,
-  });
-
-  const generatedDirs = [...generated].map((entry) =>
-    entry.endsWith(path.sep) ? entry : `${entry}${path.sep}`,
+  const outputs = collectGeneratedOutputs(
+    [sourceConfig, ...(options.siblingSources ?? [])].map((entry) => ({
+      sourceConfig: entry,
+    })),
+    configDir,
   );
-  const files = matches
-    .map((match) => path.resolve(match))
-    .filter(
-      (match) =>
-        !generated.has(match) &&
-        !generatedDirs.some((dir) => match.startsWith(dir)),
-    )
-    .sort();
+  for (const excluded of options.excludePaths ?? []) {
+    outputs.paths.add(path.resolve(configDir, excluded));
+  }
+  const files = (
+    await discoverDocuments(sourceConfig.documents, {
+      cwd: configDir,
+      configDir,
+      outputs,
+    })
+  ).map((file) => file.absolutePath);
   const templates: PluckedTemplate[] = [];
   const diagnostics: PluckDiagnostic[] = [];
   const tagNames = options.tagNames ?? DEFAULT_TAG_NAMES;

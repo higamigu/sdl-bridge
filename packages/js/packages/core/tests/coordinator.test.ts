@@ -328,9 +328,9 @@ describe("BridgeCoordinator", () => {
       response.writeHead(200, { "Content-Type": "text/plain", ETag: etag });
       response.end(sdl);
     });
-    const queryPath = path.join(directory, "src/query.ts");
+    const queryPath = path.join(directory, "src/query.graphql");
     await fs.mkdir(path.dirname(queryPath), { recursive: true });
-    await fs.writeFile(queryPath, "// first\n");
+    await fs.writeFile(queryPath, "query First { hello }\n");
 
     const coordinator = coordinatorFor(
       configFor({
@@ -340,7 +340,7 @@ describe("BridgeCoordinator", () => {
             url: `${server.url}/schema.graphql`,
             pollIntervalMs: 60_000,
           },
-          documents: ["src/**/*.ts"],
+          documents: ["src/**/*.graphql"],
           outputs: {
             sdl: { path: "generated/schema.graphql" },
             codegen: { generates: { "generated/types.ts": {} } },
@@ -373,7 +373,7 @@ describe("BridgeCoordinator", () => {
       const lockfilePath = path.join(directory, ".sdl-bridge.lock.json");
       const before = (await readLockfile(lockfilePath)).sources.core;
 
-      await fs.writeFile(queryPath, "// second\n");
+      await fs.writeFile(queryPath, "query Second { hello }\n");
       await waitFor(
         async () =>
           (await readLockfile(lockfilePath)).sources.core?.inputsHash !==
