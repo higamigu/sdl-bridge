@@ -19,7 +19,9 @@ from pathlib import Path
 from .diagnostics import Diagnostic, DiagnosticCode, Severity, display_path
 
 IGNORE_MARKER = "# sdl-bridge-ignore"
-_EXCLUDED_SEGMENTS = frozenset({".venv", "__pycache__", ".git", "node_modules"})
+# Keywords that carry the document in common GraphQL libraries
+_DOCUMENT_KEYWORDS = ("query", "request_string", "source", "document")
+EXCLUDED_SEGMENTS = frozenset({".venv", "__pycache__", ".git", "node_modules"})
 _NEWLINE = re.compile(r"\r\n|\r|\n")
 _GRAPHQL_SUFFIXES = frozenset({".graphql", ".gql"})
 
@@ -114,7 +116,7 @@ def discover_documents(
                     parts = absolute.relative_to(base).parts
                 except ValueError:
                     parts = absolute.parts
-                if _EXCLUDED_SEGMENTS.intersection(parts):
+                if EXCLUDED_SEGMENTS.intersection(parts):
                     continue
                 found.setdefault(absolute, path)
     return sorted(found.values())
@@ -215,17 +217,18 @@ def _extract_python(text: str, ctx: _FileContext, result: ExtractionResult) -> N
 
     lines = _NEWLINE.split(text)
     calls = [
-        node
+        (node, arg)
         for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and node.args and _call_name(node) in ctx.names
+        if isinstance(node, ast.Call)
+        and _call_name(node) in ctx.names
+        and (arg := _document_argument(node)) is not None
     ]
-    calls.sort(key=lambda n: (n.lineno, n.col_offset))
-    for call in calls:
-        arg = call.args[0]
+    calls.sort(key=lambda item: (item[0].lineno, item[0].col_offset))
+    for call, arg in calls:
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
             result.documents.append(_literal_document(text, lines, file, shown, arg))
             continue
-        if _is_ignored(lines, call.lineno):
+        if _is_ignored(lines, call.lineno) or _is_ignored(lines, arg.lineno):
             continue
         severity: Severity = "error" if ctx.fail_on_warnings else "warning"
         result.diagnostics.append(
@@ -247,6 +250,17 @@ def _call_name(call: ast.Call) -> str | None:
     if isinstance(func, ast.Attribute):
         return func.attr
     return None
+
+
+def _document_argument(call: ast.Call) -> ast.expr | None:
+    """The first argument; without positional ones, the keyword that names a document."""
+    if call.args:
+        return call.args[0]
+    by_name = {keyword.arg: keyword.value for keyword in call.keywords}
+    for name in _DOCUMENT_KEYWORDS:
+        if name in by_name:
+            return by_name[name]
+    return call.keywords[0].value if call.keywords else None
 
 
 def _is_ignored(lines: list[str], lineno: int) -> bool:

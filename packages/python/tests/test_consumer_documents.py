@@ -258,3 +258,42 @@ def test_multiline_implicit_concatenation_is_inexact(tmp_path):
     assert doc.exact is False
     assert (doc.line, doc.column) == (2, 6)
     assert doc.map_location(1, 9) == (2, 6)
+
+
+def test_keyword_arguments_are_extracted(tmp_path):
+    f = tmp_path / "c.py"
+    f.write_text(
+        'A = gql(query="query A { a }")\n'
+        'B = gql(request_string="query B { b }")\n'
+        'C = graphql(schema=schema, source="query C { c }")\n'
+        'D = gql(operation_name="D", query="query D { d }")\n'
+        'E = gql(text="query E { e }")\n'
+    )
+    result = _extract(tmp_path, [f])
+    assert [d.text for d in result.documents] == [
+        f"query {name} {{ {name.lower()} }}" for name in "ABCDE"
+    ]
+    assert (result.documents[0].line, result.documents[0].column) == (1, 16)
+    assert result.diagnostics == []
+
+
+def test_dynamic_keyword_arguments_are_reported(tmp_path):
+    f = tmp_path / "c.py"
+    f.write_text('A = gql(query=build())\nB = gql(**options)\nC = gql()\n')
+    result = _extract(tmp_path, [f])
+    assert result.documents == []
+    assert [(d.code, d.line, d.column) for d in result.diagnostics] == [
+        ("DYNAMIC_DOCUMENT", 1, 15),
+        ("DYNAMIC_DOCUMENT", 2, 11),
+    ]
+
+
+def test_ignore_marker_next_to_the_argument_of_a_multiline_call(tmp_path):
+    f = tmp_path / "c.py"
+    f.write_text(
+        "A = gql(\n    build()  # sdl-bridge-ignore\n)\n"
+        "B = gql(\n\n    # sdl-bridge-ignore\n    build()\n)\n"
+        "C = gql(\n    build()\n)\n"
+    )
+    result = _extract(tmp_path, [f])
+    assert [d.line for d in result.diagnostics] == [10]

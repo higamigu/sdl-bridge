@@ -137,14 +137,14 @@ call_names = ["gql", "graphql"]
 
 Source types: `http` (an sdl-bridge server base URL or a direct SDL URL; `headers` support `${VAR}`, resolved only when the source is contacted; `poll_interval_ms` sets the `watch` polling interval for URLs without an event stream), `file` (`path`), and `command` (`cmd`, `cwd`, and optional `watch_paths` that re-run it during `watch`). Configured command sources and custom output hooks execute through a shell, matching the JavaScript implementation; use them only with trusted project configuration. Custom hooks receive `SDL_BRIDGE_SOURCE`, `SDL_BRIDGE_SDL_PATH` (absolute snapshot path), and `SDL_BRIDGE_HASH` in their environment.
 
-Operations are found statically (`ast`, nothing is imported) in `.graphql`/`.gql` files and in the first string-literal argument of calls named in `call_names`. Define the marker in your project:
+Operations are found statically (`ast`, nothing is imported) in `.graphql`/`.gql` files and in the first argument of calls named in `call_names`, if it is a string literal. Calls with only keyword arguments use `query`, `request_string`, `source` or `document`, or else the first keyword. Define the marker in your project:
 
 ```python
 def gql(document: str) -> str:
     return document
 ```
 
-Dynamic strings (f-strings, variables) produce a `DYNAMIC_DOCUMENT` warning; silence one with `# sdl-bridge-ignore` on the call line or the line above.
+Dynamic strings (f-strings, variables) produce a `DYNAMIC_DOCUMENT` warning; silence one with `# sdl-bridge-ignore` on the line of the call or of its argument, or on the line above either.
 
 | Command | Purpose |
 |---|---|
