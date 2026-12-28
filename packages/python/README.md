@@ -36,6 +36,8 @@ watch_paths = ["app"]
 snapshot_path = "schema.graphql"
 ```
 
+Relative paths (`watch_paths`, `snapshot_path`, `env_file`, `pythonpath`) and `ignore_globs` refer to the directory that contains this `pyproject.toml`. Paths passed on the command line refer to the current directory. To run commands from a subdirectory, also set `pythonpath = ["."]`, because Python imports the target from the current directory by default.
+
 ## CLI Commands
 
 | Command | Description |

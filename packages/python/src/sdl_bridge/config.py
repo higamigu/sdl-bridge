@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -41,16 +42,20 @@ class ProjectConfig:
     pythonpath: list[str] = field(default_factory=list)
     project_name: str | None = None
     config_path: str | None = None
+    # What relative ignore globs refer to; None means the current directory.
+    base_dir: str | None = None
 
     def resolved_source_id(self) -> str:
         if self.source_id:
             return self.source_id
         if self.project_name:
             return self.project_name
-        return Path.cwd().name
+        return Path(self.base_dir or Path.cwd()).name
 
 
 _LIST_KEYS = {"watch_paths", "ignore_globs", "cors_origins", "pythonpath"}
+_PATH_KEYS = {"snapshot_path", "env_file"}
+_PATH_LIST_KEYS = {"watch_paths", "pythonpath"}
 _BOOL_KEYS = {"sort_schema"}
 _INT_KEYS = {"port", "debounce_ms"}
 _FLOAT_KEYS = {"worker_timeout_s"}
@@ -117,11 +122,21 @@ def _validate_value(key: str, value: Any, path: Path) -> Any:
     return value
 
 
+def _resolve_path(base: Path, value: str) -> str:
+    """Absolute path of *value*, without resolving symlinks."""
+
+    return os.path.abspath(base / Path(value).expanduser())
+
+
 def load_project_config(
     start: str | Path | None = None,
     overrides: dict[str, Any] | None = None,
 ) -> ProjectConfig:
-    """Load ``[tool.sdl_bridge]`` and apply non-None CLI override values."""
+    """Load ``[tool.sdl_bridge]`` and apply non-None CLI override values.
+
+    Relative paths in the file refer to its directory. Overrides are kept as
+    given, so they refer to the current directory.
+    """
 
     config = ProjectConfig()
     path = find_pyproject(start)
@@ -143,6 +158,16 @@ def load_project_config(
             if value is None:
                 continue
             setattr(config, key, _validate_value(key, value, path))
+
+        if table:
+            base = path.parent
+            config.base_dir = str(base)
+            for key in _PATH_KEYS:
+                if value := getattr(config, key):
+                    setattr(config, key, _resolve_path(base, value))
+            for key in _PATH_LIST_KEYS:
+                values = getattr(config, key)
+                setattr(config, key, [_resolve_path(base, value) for value in values])
 
     if overrides:
         for key, value in overrides.items():

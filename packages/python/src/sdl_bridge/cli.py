@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
@@ -73,6 +74,13 @@ def _extract_or_fail(
 def _normalize_snapshot_text(text: str) -> str:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     return f"{normalized.rstrip()}\n"
+
+
+def _display_path(path: str) -> str:
+    """*path* relative to the current directory if it is inside."""
+
+    relative = os.path.relpath(path) if Path(path).is_relative_to(Path.cwd()) else path
+    return Path(relative).as_posix()
 
 
 def _breaking_description(change: Any) -> str:
@@ -277,7 +285,9 @@ def check(
     )
     actual = result.sdl or ""
 
-    snapshot = snapshot_path or config.snapshot_path
+    snapshot = snapshot_path or (
+        _display_path(config.snapshot_path) if config.snapshot_path else None
+    )
     if snapshot:
         path = Path(snapshot)
         try:
