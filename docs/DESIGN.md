@@ -75,8 +75,8 @@ The wire contract is framework-agnostic so future Python plugins (`ariadne`, `gr
 
 Adapters may supply framework-printed SDL (Strawberry sets `AdapterResult.sdl`
 from `str(schema)`). When that SDL carries applied directives the core schema
-does not retain, core merges them — along with any missing directive/type
-definitions — into a deterministic AST before sorting and hashing, so `@oneOf`
+does not retain, or has with different arguments, core merges them — along with
+any missing directive/type definitions — into a deterministic AST before sorting and hashing, so `@oneOf`
 and federation `@key` / `@link` applications survive canonicalization. With no
 new applications, canonicalization stays on the core path and hashes are
 unchanged. The supported printer range starts at graphql-core 3.3

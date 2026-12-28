@@ -10,11 +10,13 @@ import hashlib
 import os
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 from graphql import (
+    DEFAULT_DEPRECATION_REASON,
     DirectiveDefinitionNode,
     DocumentNode,
     EnumTypeDefinitionNode,
@@ -30,6 +32,7 @@ from graphql import (
     ScalarTypeExtensionNode,
     SchemaDefinitionNode,
     SchemaExtensionNode,
+    StringValueNode,
     UnionTypeDefinitionNode,
     UnionTypeExtensionNode,
     lexicographic_sort_schema,
@@ -61,14 +64,45 @@ def _children(node: object, attribute: str) -> tuple:
     return tuple(getattr(node, attribute, None) or ())
 
 
-def _collect_directive_keys(document: DocumentNode) -> set[tuple[str, str, str, str]]:
-    """Collect applied-directive presence keys, ignoring directive arguments."""
+def _directive_arguments(directive: object) -> tuple[tuple[str, str], ...]:
+    """Argument names and values, the same for every way to write them.
 
-    keys: set[tuple[str, str, str, str]] = set()
+    ``@deprecated`` equals ``@deprecated(reason: "No longer supported")``, the order
+    of arguments has no meaning, and a string may be written as a block string.
+    """
+
+    arguments: dict[str, str] = {}
+    for argument in _children(directive, "arguments"):
+        value = argument.value
+        if isinstance(value, StringValueNode):
+            value = StringValueNode(value=value.value, block=False)
+        arguments[_node_name(argument)] = print_ast(value)
+    if _node_name(directive) == "deprecated":
+        arguments.setdefault(
+            "reason", print_ast(StringValueNode(value=DEFAULT_DEPRECATION_REASON, block=False))
+        )
+    return tuple(sorted(arguments.items()))
+
+
+_DirectiveKey = tuple[str, str, str, str, tuple[tuple[str, str], ...]]
+
+
+def _collect_directive_keys(document: DocumentNode) -> Counter[_DirectiveKey]:
+    """Count applied directives by location, name and arguments."""
+
+    keys: Counter[_DirectiveKey] = Counter()
 
     def add(node: object, kind: str, type_name: str, field_name: str) -> None:
         for directive in _children(node, "directives"):
-            keys.add((kind, type_name, field_name, _node_name(directive)))
+            keys[
+                (
+                    kind,
+                    type_name,
+                    field_name,
+                    _node_name(directive),
+                    _directive_arguments(directive),
+                )
+            ] += 1
 
     for definition in document.definitions:
         type_name = _node_name(definition)
@@ -450,8 +484,8 @@ def _merge_applied_directives(
     printer emits (notably Strawberry's ``@oneOf`` and federation ``@key`` /
     ``@link``). When the framework SDL adds applications, start from its
     definitions and append missing core definitions (directive definitions,
-    helper scalars/enums) so the result remains buildable. With no new
-    applications, return ``None`` and leave canonicalization on the untouched
+    helper scalars/enums) so the result remains buildable. The same goes for
+    applications with different arguments. With no new applications, return ``None`` and leave canonicalization on the untouched
     core path so existing hashes stay byte-identical.
     """
 
@@ -566,7 +600,8 @@ def canonicalize_schema(
     exact bytes with SHA-256.
 
     Adapters may supply framework-printed SDL; it is merged into core SDL only
-    when it carries applied directives that the core schema does not retain.
+    when it carries applied directives, or directive arguments, that the core
+    schema does not retain.
     """
 
     canonical_sdl = None
