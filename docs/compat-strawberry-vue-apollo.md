@@ -20,7 +20,7 @@ Environment used for the probes:
 | Vue SFC `<script>` + `<script setup lang="ts">`, Options API `apollo:` blocks | ✅ Plucked with correct line/column |
 | `gql` from `graphql-tag` / `@apollo/client`, aliased import (`gql as g`), `/* GraphQL */` comments, client-preset `graphql()` | ✅ Plucked |
 | `.graphql` with `#import`, cross-module `${FRAGMENT}` interpolation | ✅ Resolved |
-| Apollo `@client` fields | ✅ Skipped with warning, or validated via `clientSchema` |
+| Apollo `@client` fields and fragments | ✅ Skipped with warning, or validated via `clientSchema` |
 | Apollo client directives `@connection`, `@nonreactive`, `@defer`, `@export`, `@unmask` | ⚠️ Rejected as "Unknown directive" unless declared in `clientSchema`. This is undocumented (F4). |
 | `clientSchema` + codegen | ❌ `validate` passes but `sync` fails (F5) |
 | Generated codegen files containing `gql` (e.g. `typescript-vue-apollo`) | ✅ Excluded from plucking |

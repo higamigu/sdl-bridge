@@ -905,6 +905,7 @@ The following refinements were incorporated across `v0.1.x` and `v0.2.0` based o
    - Each operation template is validated as its own `DocumentNode` with its transitively referenced fragments (allowing one anonymous operation per template by default, with `validation.requireNamedOperations` for strict named-operation enforcement).
 4. **Apollo `@client` & Configurable Validation Rules:**
    - `validation.clientDirectives` (default `["client"]`) and `validation.clientSchema` (inline SDL or file path, excluded from document plucking) support client-only fields without false `Unknown directive` / `Cannot query field` errors.
+   - A field covered by a client directive that neither schema defines is skipped with a `CLIENT_DIRECTIVE_FIELD` warning. On an inline fragment or fragment spread, the directive covers the fields selected directly in the fragment, and an undefined fragment type skips the whole fragment. A named fragment is covered only if all of its spreads in the source are, because any other spread sends its fields to the server.
    - `validation.rules` supports `"off" | "warn" | "error"` policies for `noUnusedFragments` (default `"warn"`), `loneAnonymousOperation` (default `"error"`), and `uniqueOperationNames` (default `"error"`).
 5. **Deterministic Exit Codes, Live Health & Multi-Schema Strawberry:**
    - `check` computes its top-level exit code deterministically regardless of source order: `5 > 3 > 1 > 4 > 2 > 0`.

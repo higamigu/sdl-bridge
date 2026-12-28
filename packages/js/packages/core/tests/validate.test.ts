@@ -934,6 +934,146 @@ describe("validator/validate", () => {
     expect(client?.message).toContain("@clientOnly");
   });
 
+  describe("client directives on fragments", () => {
+    const CLIENT_SCHEMA = [
+      "type LocalItem { id: ID! }",
+      "extend type Query { localOnly: String localItem: LocalItem }",
+    ].join("\n");
+
+    async function validateDocument(
+      lines: string[],
+      validation: SdlBridgeConfig["validation"] = {},
+    ) {
+      await writeSchema();
+      await write("src/client.graphql", lines.join("\n"));
+      return validate(
+        { ...configFor(sourceConfig(["src/**/*.graphql"])), validation },
+        { configDir: directory },
+      );
+    }
+
+    it("skips undefined fields of an inline fragment with a warning", async () => {
+      const report = await validateDocument([
+        "query Q($a: String) {",
+        "  hello",
+        "  ... on Query @client {",
+        "    localOnly(a: $a) { anything }",
+        "  }",
+        "}",
+      ]);
+
+      expect(report.exitCode).toBe(0);
+      expect(report.diagnostics).toEqual([
+        expect.objectContaining({
+          code: "CLIENT_DIRECTIVE_FIELD",
+          severity: "warning",
+          file: "src/client.graphql",
+          line: 4,
+          column: 5,
+        }),
+      ]);
+      expect(report.diagnostics[0]?.message).toContain('"localOnly"');
+      expect(report.diagnostics[0]?.message).toContain("@client");
+    });
+
+    it("applies to nested inline fragments and fragments without a type", async () => {
+      const report = await validateDocument([
+        "query Q { hello ... @client { ... on Query { localOnly } } }",
+      ]);
+
+      expect(report.exitCode).toBe(0);
+      expect(report.diagnostics.map((item) => item.code)).toEqual([
+        "CLIENT_DIRECTIVE_FIELD",
+      ]);
+    });
+
+    it("skips an inline fragment on an undefined type", async () => {
+      const report = await validateDocument([
+        "query Q { hello ... on LocalThing @client { id } }",
+      ]);
+
+      expect(report.exitCode).toBe(0);
+      expect(report.diagnostics).toEqual([
+        expect.objectContaining({ code: "CLIENT_DIRECTIVE_FIELD", column: 17 }),
+      ]);
+      expect(report.diagnostics[0]?.message).toContain('"LocalThing"');
+    });
+
+    it("skips undefined fields of a fragment spread in another file", async () => {
+      await write(
+        "src/local.graphql",
+        "fragment Local on Query { localOnly ...Nested }\nfragment Nested on LocalThing { id }\n",
+      );
+      const report = await validateDocument([
+        "query Q { hello ...Local @client }",
+      ]);
+
+      expect(report.exitCode).toBe(0);
+      expect(
+        report.diagnostics.map(({ code, file, line }) => ({ code, file, line })),
+      ).toEqual([
+        { code: "CLIENT_DIRECTIVE_FIELD", file: "src/local.graphql", line: 1 },
+        { code: "CLIENT_DIRECTIVE_FIELD", file: "src/local.graphql", line: 2 },
+      ]);
+    });
+
+    it("skips a fragment that is only spread under an undefined client field", async () => {
+      const report = await validateDocument([
+        "query Q { hello localItem @client { ...Item } }",
+        "fragment Item on LocalItem { id }",
+      ]);
+
+      expect(report.exitCode).toBe(0);
+      expect(report.diagnostics.map((item) => item.line)).toEqual([1, 2]);
+    });
+
+    it("still validates a fragment that is also spread without the directive", async () => {
+      const report = await validateDocument([
+        "query Local { hello ...Bits @client }",
+        "query Server { hello ...Bits }",
+        "fragment Bits on Query { localOnly }",
+      ]);
+
+      expect(report.exitCode).toBe(1);
+      expect(report.diagnostics).toEqual([
+        expect.objectContaining({
+          code: "INVALID_OPERATION",
+          message: 'Cannot query field "localOnly" on type "Query".',
+          line: 3,
+        }),
+      ]);
+    });
+
+    it("validates against clientSchema when it declares the fields", async () => {
+      const valid = await validateDocument(
+        [
+          "query Q { hello ... on Query @client { localOnly } ...Item @client }",
+          "fragment Item on Query { localItem { id } }",
+        ],
+        { clientSchema: CLIENT_SCHEMA },
+      );
+      expect(valid.diagnostics).toEqual([]);
+
+      const invalid = await validateDocument(
+        ["query Q { hello ... on Query @client { localItem { missing } } }"],
+        { clientSchema: CLIENT_SCHEMA },
+      );
+      expect(invalid.exitCode).toBe(1);
+      expect(invalid.diagnostics.map((item) => item.message)).toEqual([
+        'Cannot query field "missing" on type "LocalItem".',
+      ]);
+    });
+
+    it("still reports an unknown fragment", async () => {
+      const report = await validateDocument(["query Q { hello ...Nope @client }"]);
+
+      expect(report.exitCode).toBe(1);
+      expect(report.diagnostics.map((item) => item.message)).toEqual([
+        'Unknown fragment "Nope".',
+      ]);
+    });
+  });
+
   it("reports fragments that no operation reaches", async () => {
     await writeSchema();
     await write(
