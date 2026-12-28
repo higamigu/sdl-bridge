@@ -36,7 +36,13 @@ from graphql.validation import (
     UniqueOperationNamesRule,
 )
 
-from .config import ConsumerConfig, RulePolicy, SourceConfig, ValidationConfig
+from .config import (
+    ConsumerConfig,
+    RulePolicy,
+    SourceConfig,
+    ValidationConfig,
+    resolve_path,
+)
 from .diagnostics import (
     Diagnostic,
     Report,
@@ -399,9 +405,12 @@ def generated_paths(config: ConsumerConfig) -> set[Path]:
     for source in config.sources.values():
         paths.add(source.snapshot_path(config.config_dir))
         if source.codegen is not None:
-            paths.add(config.config_dir / source.codegen.path)
+            paths.add(resolve_path(config.config_dir, source.codegen.path))
         if source.custom is not None:
-            paths.update(config.config_dir / output for output in source.custom.outputs)
+            paths.update(
+                resolve_path(config.config_dir, output)
+                for output in source.custom.outputs
+            )
     # Lexical (no symlink resolution), matching discover_documents.
     return {Path(os.path.abspath(path)) for path in paths}
 

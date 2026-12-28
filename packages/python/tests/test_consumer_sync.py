@@ -499,6 +499,63 @@ def test_sync_discovers_documents_once_per_source(
     assert outcome.status == "updated" and calls == ["d"]
 
 
+@pytest.fixture
+def home(consumer_project, monkeypatch):
+    directory = consumer_project.root / "home"
+    directory.mkdir()
+    monkeypatch.setenv("HOME", str(directory))
+    monkeypatch.setenv("USERPROFILE", str(directory))
+    return directory
+
+
+def test_sync_and_check_expand_the_home_directory(consumer_project, home):
+    (home / "up.graphql").write_text("type Query {\n  ping: String\n}\n")
+    (home / "docs").mkdir()
+    (home / "docs/ping.graphql").write_text("query Ping { ping }\n")
+    consumer_project.write_pyproject(
+        """
+        [tool.sdl_bridge]
+        lockfile = "~/lock.json"
+
+        [tool.sdl_bridge.sources.up]
+        source = { type = "file", path = "~/up.graphql" }
+        ci_source = { type = "command", cmd = "cat up.graphql", cwd = "~" }
+        documents = ["~/docs/*.graphql", "~/gen/*.py"]
+
+        [tool.sdl_bridge.sources.up.outputs]
+        sdl = { path = "~/gen/up.graphql" }
+        codegen = { path = "~/gen/types.py" }
+        custom = { command = "cp up.graphql gen/copy.graphql", cwd = "~", outputs = ["~/gen/copy.graphql"] }
+        """
+    )
+    config = load_consumer_config()
+
+    [outcome] = sync_sources(config)
+    assert outcome.status == "updated", outcome.message
+    assert "PingResult" in (home / "gen/types.py").read_text()
+    assert (home / "gen/copy.graphql").is_file()
+    assert not (consumer_project.root / "~").exists()
+
+    [again] = sync_sources(config, ci=True)
+    assert again.status == "unchanged", again.message
+    assert run_check(config, artifacts=True).exit_code == 0
+
+
+def test_a_tilde_without_a_known_home_is_a_plain_name(consumer_project):
+    consumer_project.write("~nobody-here/up.graphql", "type Query { ping: String }\n")
+    consumer_project.write_pyproject(
+        """
+        [tool.sdl_bridge.sources.up]
+        source = { type = "file", path = "~nobody-here/up.graphql" }
+        documents = []
+        outputs = { sdl = { path = "~nobody-here/out.graphql" } }
+        """
+    )
+    [outcome] = sync_sources(load_consumer_config())
+    assert outcome.status == "updated", outcome.message
+    assert (consumer_project.root / "~nobody-here/out.graphql").is_file()
+
+
 def test_a_custom_only_source_needs_no_documents(consumer_project):
     consumer_project.write("up.graphql", "type Query { ping: String }\n")
     consumer_project.write_pyproject(

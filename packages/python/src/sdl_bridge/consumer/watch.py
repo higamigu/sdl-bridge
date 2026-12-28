@@ -33,6 +33,7 @@ from .config import (
     HttpEndpoint,
     SourceConfig,
     resolve_headers,
+    resolve_path,
 )
 from .documents import EXCLUDED_SEGMENTS, expand_braces
 from .lockfile import LockEntry, hash_bytes, match_sdl_snapshot, read_lockfile
@@ -555,7 +556,7 @@ def _split_patterns(config_dir: Path, patterns: Sequence[str]) -> list[tuple[Pat
             cut = literal.rfind("/") + 1
             head = normalized[:cut] or "."
             segments = [part for part in normalized[cut:].split("/") if part not in ("", ".")]
-            split.append((_real(config_dir / head), segments))
+            split.append((_real(resolve_path(config_dir, head)), segments))
     return split
 
 
@@ -696,7 +697,7 @@ class ConsumerWatch:
                 )
             ]
         if isinstance(endpoint, FileEndpoint):
-            return [_FileWatcher(self, source, _real(config_dir / endpoint.path)).worker]
+            return [_FileWatcher(self, source, _real(resolve_path(config_dir, endpoint.path))).worker]
         assert isinstance(endpoint, CommandEndpoint)
         return _CommandWatcher(self, source, endpoint).workers
 
@@ -798,8 +799,8 @@ class _CommandWatcher:
         self._source = source
         self._endpoint = endpoint
         self._run_lock = threading.Lock()
-        cwd = _real(owner.config.config_dir / (endpoint.cwd or "."))
-        self._paths = [cwd / path for path in endpoint.watch_paths]
+        cwd = _real(resolve_path(owner.config.config_dir, endpoint.cwd or "."))
+        self._paths = [resolve_path(cwd, path) for path in endpoint.watch_paths]
         self._fingerprint: dict[str, tuple[int, int]] | None = None
         self.workers: list[_Worker] = [_OneShot(source.name, owner._stop, self._run)]
         self.workers.extend(

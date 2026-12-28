@@ -7,6 +7,7 @@ ignored by the producer loader), so one project can be both.
 from __future__ import annotations
 
 import ast
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -83,7 +84,7 @@ class SourceConfig:
 
     def snapshot_path(self, config_dir: Path) -> Path:
         if self.sdl is not None:
-            return _resolve(config_dir, self.sdl.path)
+            return resolve_path(config_dir, self.sdl.path)
         return config_dir / ".sdl-bridge" / "cache" / f"{self.name}.schema.graphql"
 
     def select_endpoint(self, ci: bool) -> Endpoint:
@@ -124,9 +125,12 @@ class ConsumerConfig:
         return chosen
 
 
-def _resolve(base: Path, value: str) -> Path:
-    path = Path(value).expanduser()
-    return path if path.is_absolute() else base / path
+def resolve_path(base: Path, value: str) -> Path:
+    """A configured path with ``~`` expanded, relative to ``base``.
+
+    A ``~name`` that is not a known user stays as it is, like in a shell.
+    """
+    return base / os.path.expanduser(value)
 
 
 def resolve_headers(
@@ -391,7 +395,7 @@ def _check_duplicate_outputs(config_dir: Path, sources: Mapping[str, SourceConfi
         if source.custom:
             paths.extend(source.custom.outputs)
         for raw in paths:
-            resolved = Path(_resolve(config_dir, raw)).resolve()
+            resolved = resolve_path(config_dir, raw).resolve()
             owner = seen.get(resolved)
             if owner is not None:
                 raise ConfigError(
@@ -439,7 +443,7 @@ def load_consumer_config(start: str | Path | None = None) -> ConsumerConfig:
 
     return ConsumerConfig(
         config_dir=config_dir,
-        lockfile=_resolve(config_dir, lockfile),
+        lockfile=resolve_path(config_dir, lockfile),
         stale_policy=stale_policy,
         tamper_check=_bool(table.get("tamper_check", True), "[tool.sdl_bridge] tamper_check"),
         validation=_validation(table.get("validation", {})),

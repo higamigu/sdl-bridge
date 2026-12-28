@@ -21,6 +21,7 @@ from .config import (
     FileEndpoint,
     HttpEndpoint,
     resolve_headers,
+    resolve_path,
 )
 from .lockfile import hash_bytes, match_sdl_snapshot, normalize_local_sdl
 
@@ -73,10 +74,6 @@ def is_sha256_hex(value: object) -> bool:
         and len(value) == 64
         and all(c in "0123456789abcdef" for c in value)
     )
-
-
-def _resolve(config_dir: Path, relative: str) -> Path:
-    return (config_dir / relative).resolve()
 
 
 _ALWAYS_SENSITIVE = ("authorization", "cookie", "proxy-authorization")
@@ -256,7 +253,7 @@ def open_event_stream(
 
 
 def _read_file(endpoint: FileEndpoint, config_dir: Path) -> bytes:
-    path = _resolve(config_dir, endpoint.path)
+    path = resolve_path(config_dir, endpoint.path).resolve()
     try:
         return path.read_bytes()
     except OSError as exc:
@@ -266,7 +263,7 @@ def _read_file(endpoint: FileEndpoint, config_dir: Path) -> bytes:
 def _run_command(
     endpoint: CommandEndpoint, config_dir: Path, timeout_s: float
 ) -> bytes:
-    cwd = _resolve(config_dir, endpoint.cwd or ".")
+    cwd = resolve_path(config_dir, endpoint.cwd or ".").resolve()
     try:
         result = run_shell_command(endpoint.cmd, cwd=cwd, timeout_s=timeout_s)
     except subprocess.TimeoutExpired as exc:

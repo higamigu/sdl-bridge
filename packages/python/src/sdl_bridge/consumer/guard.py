@@ -6,7 +6,7 @@ import os
 from collections.abc import Collection, Mapping, Sequence
 
 from ..errors import ConfigError, LockfileError
-from .config import ConsumerConfig, SourceConfig, StalePolicy
+from .config import ConsumerConfig, SourceConfig, StalePolicy, resolve_path
 from .diagnostics import Diagnostic, Report, SourceReport, build_report, display_path
 from .lockfile import LockEntry, hash_artifact, read_lockfile
 from .sources import Probe, probe_source
@@ -66,7 +66,7 @@ def _orphan_diagnostics(
     expected = {entry.sdl_path, *generated}
     if source.custom is not None:
         expected.update(
-            display_path(config.config_dir, config.config_dir / output)
+            display_path(config.config_dir, resolve_path(config.config_dir, output))
             for output in source.custom.outputs
         )
     return [
