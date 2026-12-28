@@ -356,6 +356,38 @@ describe("guard/check", () => {
     expect(offline.diagnostics).toEqual([]);
   });
 
+  it.each([
+    ["strict", "error", 2],
+    ["if-reachable", "error", 2],
+    ["warn", "warning", 0],
+  ] as const)(
+    "reports a missing lockfile entry like drift under %s",
+    async (stalePolicy, severity, exitCode) => {
+      const config = await setup({ lockHash: null, stalePolicy });
+      const report = await check({ config, configDir: directory });
+      expect(report.diagnostics).toMatchObject([{ code: "STALE_SOURCE", severity }]);
+      expect(report.exitCode).toBe(exitCode);
+    },
+  );
+
+  it("only warns about a missing lockfile entry while the source serves no SDL", async () => {
+    // `sync` could not create the entry now, so do not block under if-reachable.
+    const server = await startHttpServer((request, response) => {
+      const healthy = request.url === "/v1/health";
+      response.writeHead(healthy ? 200 : 503, { "Content-Type": "application/json" });
+      response.end(healthy ? JSON.stringify({ status: "error", hash: null }) : "");
+    });
+    servers.push(server);
+    const config = await setup({
+      source: { type: "http", url: server.url },
+      lockHash: null,
+      stalePolicy: "if-reachable",
+    });
+    const report = await check({ config, configDir: directory });
+    expect(report.diagnostics.map(({ code }) => code)).toContain("STALE_SOURCE");
+    expect(report.exitCode).toBe(0);
+  });
+
   it("strict fails on drift with exit 2 and on unreachable sources with exit 4", async () => {
     const driftConfig = await setup({
       probeSdl: SCHEMA_V2,

@@ -230,7 +230,8 @@ is stale.
 
 If every developer runs the backend locally, use `npx sdl-bridge check` instead:
 the default `if-reachable` policy compares live hashes when the backend is up and
-quietly passes when it is down.
+quietly passes when it is down. When the backend is up, a source without a
+lockfile entry fails too (exit `2`); run `sync` and commit the lockfile.
 
 ### Frontend CI (Strict Parity)
 
@@ -252,7 +253,8 @@ ciSource: {
 Under `strict`, an unreachable source, a non-`ready` health status, a missing
 lockfile entry, or a hash mismatch fails the job (exit `2` or `4`). `--artifacts`
 regenerates codegen outputs in memory and reports `STALE_ARTIFACT` (exit `3`)
-when they no longer match the working tree or lockfile.
+when they no longer match the working tree or lockfile, or when the lockfile
+still records files that the config no longer generates.
 
 ### Mixed-OS Checkouts (`.gitattributes`)
 
