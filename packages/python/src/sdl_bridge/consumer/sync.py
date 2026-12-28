@@ -18,7 +18,7 @@ from sdl_bridge.canonical import write_atomic
 from ..errors import CodegenError, ConfigError, ConnectorError, SdlBridgeError
 from .commands import run_shell_command
 from .codegen import generate_types
-from .config import ConsumerConfig, SourceConfig
+from .config import ConsumerConfig, SourceConfig, resolve_path
 from .diagnostics import Diagnostic, display_path
 from .documents import discover_documents, extract_documents
 from .lockfile import (
@@ -208,7 +208,7 @@ def render_artifacts(
         min_python=config.min_python,
     )
     return RenderResult(
-        {config.config_dir / source.codegen.path: result.text.encode("utf-8")},
+        {resolve_path(config.config_dir, source.codegen.path): result.text.encode("utf-8")},
         list(result.diagnostics),
     )
 
@@ -290,7 +290,7 @@ def _run_custom(
     custom = source.custom
     if custom is None:
         raise ConfigError(f"Source {source.name!r} has no custom command configured.")
-    cwd = config.config_dir / custom.cwd if custom.cwd else config.config_dir
+    cwd = resolve_path(config.config_dir, custom.cwd or ".")
     try:
         environment = os.environ.copy()
         environment.update(
@@ -395,7 +395,7 @@ def _apply_payload(
     if source.custom is not None:
         _run_custom(config, source, snapshot, payload.hash)
         for output in source.custom.outputs:
-            path = config.config_dir / output
+            path = resolve_path(config.config_dir, output)
             if not path.is_file():
                 raise CodegenError(
                     f"Custom command {source.custom.command!r} did not produce {output}"

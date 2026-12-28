@@ -122,6 +122,42 @@ def test_document_roots_use_literal_prefix_and_drop_nested(tmp_path):
     assert roots == sorted([(tmp_path / "lib").resolve(), (tmp_path / "src").resolve()])
 
 
+def test_watch_expands_the_home_directory(consumer_project, monkeypatch):
+    home = (consumer_project.root / "home").resolve()
+    (home / "docs").mkdir(parents=True)
+    (home / "up.graphql").write_bytes(SDL_V1)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    consumer_project.write_pyproject(
+        """
+        [tool.sdl_bridge.sources.file]
+        source = { type = "file", path = "~/up.graphql" }
+        documents = ["~/docs/*.graphql"]
+        outputs = { codegen = { path = "gen/types.py" } }
+
+        [tool.sdl_bridge.sources.command]
+        source = { type = "command", cmd = "cat up.graphql", cwd = "~", watch_paths = ["~/up.graphql"] }
+        documents = []
+        outputs = { sdl = { path = "gen/up.graphql" } }
+        """
+    )
+    session = ConsumerWatch(load_consumer_config())
+    workers = [
+        worker
+        for source in session.sources
+        for worker in (
+            *session._document_watchers(source),
+            *session._connector(source, None),
+        )
+    ]
+    roots = {w.label: w.roots for w in workers if hasattr(w, "roots")}
+    assert roots == {
+        "file:documents": [home / "docs"],
+        "file:files": [home],
+        "command:files": [home],
+    }
+
+
 # --- HTTP / SSE ---------------------------------------------------------------
 
 

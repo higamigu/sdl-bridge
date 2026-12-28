@@ -133,7 +133,7 @@ codegen = { path = "app/clients/upstream/types.py", scalars = { DateTime = "str"
 call_names = ["gql", "graphql"]
 ```
 
-**Path resolution.** Every relative path in `[tool.sdl_bridge]` (`documents` globs, `outputs`, `file` sources, `command` `cwd`, `lockfile`) resolves against the directory that contains the `pyproject.toml` (the config dir), not the current working directory. `sdl-bridge` finds that file by walking up from the current directory, so commands behave the same from any subdirectory.
+**Path resolution.** Every relative path in `[tool.sdl_bridge]` (`documents` globs, `outputs`, `file` sources, `command` `cwd`, `lockfile`) resolves against the directory that contains the `pyproject.toml` (the config dir), not the current working directory. `sdl-bridge` finds that file by walking up from the current directory, so commands behave the same from any subdirectory. A leading `~` is the home directory.
 
 Source types: `http` (an sdl-bridge server base URL or a direct SDL URL; `headers` support `${VAR}`, resolved only when the source is contacted; `poll_interval_ms` sets the `watch` polling interval for URLs without an event stream), `file` (`path`), and `command` (`cmd`, `cwd`, and optional `watch_paths` that re-run it during `watch`). Configured command sources and custom output hooks execute through a shell, matching the JavaScript implementation; use them only with trusted project configuration. Custom hooks receive `SDL_BRIDGE_SOURCE`, `SDL_BRIDGE_SDL_PATH` (absolute snapshot path), and `SDL_BRIDGE_HASH` in their environment.
 

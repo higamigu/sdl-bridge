@@ -16,6 +16,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .config import resolve_path
 from .diagnostics import Diagnostic, DiagnosticCode, Severity, display_path
 
 IGNORE_MARKER = "# sdl-bridge-ignore"
@@ -105,7 +106,8 @@ def discover_documents(
     found: dict[Path, Path] = {}
     for pattern in patterns:
         for expanded in expand_braces(pattern):
-            for match in glob.glob(str(Path(config_dir) / expanded), recursive=True):
+            target = resolve_path(Path(config_dir), expanded)
+            for match in glob.glob(str(target), recursive=True):
                 path = Path(match)
                 if not path.is_file():
                     continue
