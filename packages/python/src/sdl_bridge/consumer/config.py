@@ -26,7 +26,8 @@ DEFAULT_LOCKFILE = ".sdl-bridge.lock.json"
 DEFAULT_MIN_PYTHON = (3, 10)
 
 _ENV_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_REQUIRES_PYTHON = re.compile(r">=\s*3\.(\d+)")
+# The version clauses that set a lower bound: >=, >, ~=, == and ===.
+_LOWER_BOUND = re.compile(r"(?:>=?|~=|===?)\s*(\d+)\.(\d+)")
 _SCALAR_NAMES = {"str", "int", "float", "bool", "Any", "None", "dict", "list"}
 
 
@@ -405,6 +406,15 @@ def _check_duplicate_outputs(config_dir: Path, sources: Mapping[str, SourceConfi
             seen[resolved] = source.name
 
 
+def _min_python(requires: Any) -> tuple[int, int]:
+    """The lowest Python version that ``project.requires-python`` allows."""
+    bounds = _LOWER_BOUND.findall(requires) if isinstance(requires, str) else []
+    return max(
+        ((int(major), int(minor)) for major, minor in bounds),
+        default=DEFAULT_MIN_PYTHON,
+    )
+
+
 def load_consumer_config(start: str | Path | None = None) -> ConsumerConfig:
     """Load and validate the consumer part of ``[tool.sdl_bridge]``."""
 
@@ -438,8 +448,6 @@ def load_consumer_config(start: str | Path | None = None) -> ConsumerConfig:
 
     project = document.get("project", {})
     requires = project.get("requires-python") if isinstance(project, dict) else None
-    match = _REQUIRES_PYTHON.search(requires) if isinstance(requires, str) else None
-    min_python = (3, int(match.group(1))) if match else DEFAULT_MIN_PYTHON
 
     return ConsumerConfig(
         config_dir=config_dir,
@@ -448,5 +456,5 @@ def load_consumer_config(start: str | Path | None = None) -> ConsumerConfig:
         tamper_check=_bool(table.get("tamper_check", True), "[tool.sdl_bridge] tamper_check"),
         validation=_validation(table.get("validation", {})),
         sources=sources,
-        min_python=min_python,
+        min_python=_min_python(requires),
     )
