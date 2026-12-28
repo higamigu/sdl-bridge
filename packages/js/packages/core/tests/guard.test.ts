@@ -734,4 +734,39 @@ describe("guard/check", () => {
     });
     expect(report.exitCode).toBe(5);
   });
+
+  it("does not forward configured headers when a probe is redirected to another origin", async () => {
+    const seen: Array<[string | undefined, string | string[] | undefined]> = [];
+    const target = await startHttpServer((req, res) => {
+      seen.push([req.url, req.headers["x-api-key"]]);
+      if (req.url === "/v1/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ready", hash: hashBytes(SCHEMA_V1) }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain" }).end(SCHEMA_V1);
+    });
+    const front = await startHttpServer((req, res) => {
+      res.writeHead(302, { Location: `${target.url}${req.url ?? ""}` }).end();
+    });
+    servers.push(target, front);
+    await write("schema.graphql", SCHEMA_V1);
+
+    await check(
+      {
+        sources: {
+          core: {
+            source: { type: "http", url: front.url, headers: { "X-API-Key": "secret" } },
+            documents: [],
+            outputs: { sdl: { path: "schema.graphql" } },
+          },
+        },
+      },
+      { configDir: directory },
+    );
+    expect(seen.sort()).toEqual([
+      ["/v1/health", undefined],
+      ["/v1/schema.graphql", undefined],
+    ]);
+  });
 });

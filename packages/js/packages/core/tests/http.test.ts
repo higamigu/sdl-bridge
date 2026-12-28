@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import type { ServerResponse } from "node:http";
+import type { IncomingHttpHeaders, ServerResponse } from "node:http";
 import {
   DEFAULT_BACKOFF_OPTIONS,
   HttpConnector,
@@ -11,6 +11,7 @@ import {
   type SchemaUpdateReason,
 } from "@sdl-bridge/core";
 import {
+  sleep,
   startHttpServer,
   sseHeaders,
   waitFor,
@@ -407,5 +408,185 @@ describe("HttpConnector", () => {
     await connector.start();
     await waitFor(() => streams >= 2);
     expect(schemaErrors).toEqual(["last words"]);
+  });
+
+  /** Sends headers and the start of a body that never ends. */
+  async function startStalledServer(status = 200): Promise<string> {
+    const server = await startHttpServer((_req, res) => {
+      res.writeHead(status, { "Content-Type": "text/plain" });
+      res.write("type Query {");
+    });
+    cleanups.push(server.close);
+    return server.url;
+  }
+
+  it("applies timeoutMs to a stalled response body", async () => {
+    const connector = new HttpConnector({
+      url: `${await startStalledServer()}/schema.graphql`,
+      timeoutMs: 100,
+    });
+    await expect(connector.fetchOnce()).rejects.toThrow(/timed out after 100ms/);
+  }, 3_000);
+
+  it("aborts a stalled response body on stop()", async () => {
+    const connector = new HttpConnector({
+      url: `${await startStalledServer()}/schema.graphql`,
+      timeoutMs: 60_000,
+    });
+    const started = connector.start();
+    await sleep(100);
+    await connector.stop();
+    await started;
+  }, 3_000);
+
+  it("reconnects when a rejected event stream stalls its error body", async () => {
+    let streams = 0;
+    const server = await startHttpServer((req, res) => {
+      if (req.url === "/v1/events") {
+        streams += 1;
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.write("partial error");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain" }).end(V1);
+    });
+    cleanups.push(server.close);
+    const connector = new HttpConnector({
+      url: server.url,
+      timeoutMs: 100,
+      backoff: { baseMs: 5, factor: 1, capMs: 10, jitterRatio: 0 },
+    });
+    cleanups.push(() => connector.stop());
+    await connector.start();
+    await waitFor(() => streams >= 2, { timeoutMs: 2_000 });
+  });
+
+  describe("redirects", () => {
+    const secrets = { "X-API-Key": "secret", Authorization: "Bearer token" };
+
+    /** Records request headers; serves V1 and a short event stream. */
+    async function startTarget(): Promise<{
+      url: string;
+      seen: Array<{ url: string | undefined; headers: IncomingHttpHeaders }>;
+    }> {
+      const seen: Array<{ url: string | undefined; headers: IncomingHttpHeaders }> = [];
+      const server = await startHttpServer((req, res) => {
+        seen.push({ url: req.url, headers: req.headers });
+        if (req.url === "/v1/events") {
+          res.writeHead(200, sseHeaders());
+          res.flushHeaders();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/plain" }).end(V1);
+      });
+      cleanups.push(server.close);
+      return { url: server.url, seen };
+    }
+
+    async function startRedirect(target: string): Promise<string> {
+      const server = await startHttpServer((req, res) => {
+        res.writeHead(302, { Location: `${target}${req.url ?? ""}` }).end();
+      });
+      cleanups.push(server.close);
+      return server.url;
+    }
+
+    it("drops configured headers when a redirect leaves the origin", async () => {
+      const target = await startTarget();
+      const connector = new HttpConnector({
+        url: await startRedirect(target.url),
+        headers: secrets,
+        timeoutMs: 1_000,
+      });
+      cleanups.push(() => connector.stop());
+      await connector.start();
+      await waitFor(() => target.seen.length === 2);
+
+      expect(target.seen.map((request) => request.url)).toEqual([
+        "/v1/schema.graphql",
+        "/v1/events",
+      ]);
+      for (const { headers } of target.seen) {
+        expect(headers["x-api-key"]).toBeUndefined();
+        expect(headers.authorization).toBeUndefined();
+        expect(headers.accept).toBeDefined();
+      }
+      expect(connector.lastProcessedHash).toBe(hashBytes(V1));
+    });
+
+    it("does not send dropped headers when redirected back", async () => {
+      let origin = "";
+      const seen: IncomingHttpHeaders[] = [];
+      const server = await startHttpServer((req, res) => {
+        if (req.url === "/schema.graphql") {
+          res.writeHead(302, { Location: hop }).end();
+          return;
+        }
+        seen.push(req.headers);
+        res.writeHead(200, { "Content-Type": "text/plain" }).end(V1);
+      });
+      cleanups.push(server.close);
+      origin = server.url;
+      const back = await startHttpServer((_req, res) => {
+        res.writeHead(302, { Location: `${origin}/final` }).end();
+      });
+      cleanups.push(back.close);
+      const hop = back.url;
+
+      const connector = new HttpConnector({
+        url: `${origin}/schema.graphql`,
+        headers: secrets,
+        timeoutMs: 1_000,
+      });
+      await connector.fetchOnce();
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.["x-api-key"]).toBeUndefined();
+    });
+
+    it("keeps configured headers on a same-origin relative redirect", async () => {
+      const seen: IncomingHttpHeaders[] = [];
+      const server = await startHttpServer((req, res) => {
+        if (req.url === "/schema.graphql") {
+          res.writeHead(307, { Location: "/moved" }).end();
+          return;
+        }
+        seen.push(req.headers);
+        res.writeHead(200, { "Content-Type": "text/plain" }).end(V1);
+      });
+      cleanups.push(server.close);
+      const connector = new HttpConnector({
+        url: `${server.url}/schema.graphql`,
+        headers: secrets,
+        timeoutMs: 1_000,
+      });
+      expect((await connector.fetchOnce()).kind).toBe("sdl");
+      expect(seen[0]?.["x-api-key"]).toBe("secret");
+      expect(seen[0]?.authorization).toBe("Bearer token");
+    });
+
+    it("gives up on a redirect loop", async () => {
+      const server = await startHttpServer((_req, res) => {
+        res.writeHead(302, { Location: "/schema.graphql" }).end();
+      });
+      cleanups.push(server.close);
+      const connector = new HttpConnector({
+        url: `${server.url}/schema.graphql`,
+        timeoutMs: 2_000,
+      });
+      await expect(connector.fetchOnce()).rejects.toThrow(/too many redirects/i);
+      expect(server.requests).toHaveLength(21);
+    });
+
+    it("refuses a redirect to a non-HTTP URL", async () => {
+      const server = await startHttpServer((_req, res) => {
+        res.writeHead(302, { Location: "data:text/plain,type Query { a: Int }" }).end();
+      });
+      cleanups.push(server.close);
+      const connector = new HttpConnector({
+        url: `${server.url}/schema.graphql`,
+        timeoutMs: 1_000,
+      });
+      await expect(connector.fetchOnce()).rejects.toThrow(/unsupported redirect/i);
+    });
   });
 });

@@ -8,6 +8,7 @@ import {
 } from "./connectors/http.js";
 import { runCommand } from "./connectors/command.js";
 import { readSdlFile } from "./connectors/file.js";
+import { fetchWithSafeRedirects } from "./connectors/redirects.js";
 import type {
   SdlBridgeConfig,
   SourceConfig,
@@ -261,11 +262,12 @@ async function fetchHealth(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetchImpl(url, {
-      method: "GET",
-      headers: endpoint.headers,
-      signal: controller.signal,
-    });
+    const response = await fetchWithSafeRedirects(
+      fetchImpl,
+      url,
+      { headers: new Headers(endpoint.headers), signal: controller.signal },
+      Object.keys(endpoint.headers ?? {}),
+    );
     if (response.status === 404 || response.status === 405) {
       await response.body?.cancel().catch(() => undefined);
       return "not-v1";

@@ -1,6 +1,7 @@
 import { ConnectorError } from "../errors.js";
 import { hashBytes, isSha256Hex } from "../hash.js";
 import type { Logger } from "../logger.js";
+import { fetchWithSafeRedirects } from "./redirects.js";
 
 export type FetchLike = (
   input: string | URL | Request,
@@ -313,11 +314,16 @@ export class HttpConnector {
     return headers;
   }
 
-  private async requestWithTimeout(
+  /**
+   * GET `url` and pass the response to `read`. The timeout and the abort
+   * signals stay active until `read` settles, so they also cover the body.
+   */
+  private async request<T>(
     url: string,
-    init: RequestInit,
+    headers: Headers,
+    read: (response: Response) => Promise<T>,
     externalSignal?: AbortSignal,
-  ): Promise<Response> {
+  ): Promise<T> {
     const controller = new AbortController();
     let timedOut = false;
     const unlinkParent = attachAbort(this.abortController?.signal, controller);
@@ -328,8 +334,16 @@ export class HttpConnector {
     }, this.timeoutMs);
 
     try {
-      return await this.fetchImpl(url, { ...init, signal: controller.signal });
+      const response = await this.fetchFollowingRedirects(
+        url,
+        headers,
+        controller.signal,
+      );
+      return await read(response);
     } catch (error) {
+      if (error instanceof ConnectorError) {
+        throw error;
+      }
       if (!this.running && this.abortController?.signal.aborted) {
         throw new ConnectorError(`Request aborted: ${url}`, { cause: error });
       }
@@ -350,6 +364,19 @@ export class HttpConnector {
       unlinkParent();
       unlinkExternal();
     }
+  }
+
+  private fetchFollowingRedirects(
+    url: string,
+    headers: Headers,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    return fetchWithSafeRedirects(
+      this.fetchImpl,
+      url,
+      { headers, signal },
+      Object.keys(this.options.headers ?? {}),
+    );
   }
 
   /**
@@ -376,12 +403,18 @@ export class HttpConnector {
       extraHeaders["If-None-Match"] = ifNoneMatch;
     }
 
-    const response = await this.requestWithTimeout(
+    return this.request(
       this.schemaUrl,
-      { method: "GET", headers: this.buildHeaders(extraHeaders) },
+      this.buildHeaders(extraHeaders),
+      (response) => this.readSchemaResponse(response, conditionalHash),
       options.signal,
     );
+  }
 
+  private async readSchemaResponse(
+    response: Response,
+    conditionalHash: string | null,
+  ): Promise<FetchOutcome> {
     if (response.status === 304) {
       const responseEtag = response.headers.get("etag");
       if (responseEtag !== null) {
@@ -589,11 +622,11 @@ export class HttpConnector {
     try {
       let response: Response;
       try {
-        response = await this.fetchImpl(this.eventsUrl, {
-          method: "GET",
-          headers: this.buildHeaders({ Accept: "text/event-stream" }),
-          signal: controller.signal,
-        });
+        response = await this.fetchFollowingRedirects(
+          this.eventsUrl,
+          this.buildHeaders({ Accept: "text/event-stream" }),
+          controller.signal,
+        );
       } catch (error) {
         if (timedOut) {
           throw new ConnectorError(
@@ -605,8 +638,6 @@ export class HttpConnector {
           `SSE connection failed: ${this.eventsUrl}: ${errorMessage(error)}`,
           { cause: error },
         );
-      } finally {
-        clearTimeout(timer);
       }
 
       if (response.status === 404 || response.status === 405) {
@@ -635,6 +666,8 @@ export class HttpConnector {
         );
       }
 
+      // Only an accepted stream may stay open longer than the timeout.
+      clearTimeout(timer);
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       const parser = new SseParser();
