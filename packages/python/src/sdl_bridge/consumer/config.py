@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Union
+from urllib.parse import urlsplit
 
 from ..config import _read_toml, find_pyproject
 from ..errors import ConfigError
@@ -215,6 +216,20 @@ def _choice(value: Any, location: str, choices: tuple[str, ...]) -> Any:
     return value
 
 
+def _http_url(value: Any, location: str) -> str:
+    url = _string(value, location)
+    try:
+        parts = urlsplit(url)
+        parts.port  # noqa: B018 - raises for a port that is not a number in range
+        valid = parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        valid = False
+    # urlsplit accepts whitespace, or drops it, but no request can be sent with it.
+    if not valid or any(char.isspace() for char in url):
+        raise ConfigError(f"{location} must be a valid http or https URL.")
+    return url
+
+
 def _endpoint(value: Any, location: str) -> Endpoint:
     if not isinstance(value, dict):
         raise ConfigError(f"{location} must be a table.")
@@ -223,9 +238,7 @@ def _endpoint(value: Any, location: str) -> Endpoint:
         table = _table(
             value, location, {"type", "url", "headers", "timeout_ms", "poll_interval_ms"}
         )
-        url = _string(table.get("url"), f"{location}.url")
-        if not url.startswith(("http://", "https://")):
-            raise ConfigError(f"{location}.url must use http or https.")
+        url = _http_url(table.get("url"), f"{location}.url")
         headers = table.get("headers", {})
         if not isinstance(headers, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
