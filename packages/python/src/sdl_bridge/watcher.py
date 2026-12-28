@@ -81,6 +81,13 @@ class SchemaWatcher:
         self.sort_schema = config.sort_schema
         self.watch_paths = list(config.watch_paths)
         self.ignore_globs = list(config.ignore_globs)
+        self._project_root = os.path.abspath(config.base_dir or ".")
+        # Relative globs refer to the project, or to the watched directory if that
+        # is elsewhere. Changes may be reported below the real path of a symlink.
+        roots = [self._project_root, *map(os.path.abspath, self.watch_paths)]
+        self._ignore_roots = [
+            variant for root in roots for variant in (root, os.path.realpath(root))
+        ]
         self.env_file = config.env_file
         self.worker_timeout_s = config.worker_timeout_s
         self.debounce_ms = config.debounce_ms
@@ -427,16 +434,27 @@ class SchemaWatcher:
         return not self._is_ignored(path)
 
     def _is_ignored(self, path: str) -> bool:
-        normalized = path.replace("\\", "/")
-        try:
-            relative = os.path.relpath(path).replace("\\", "/")
-        except ValueError:  # pragma: no cover - Windows different drives
-            relative = normalized
-
-        candidates = [normalized, relative, f"/{relative}"]
+        absolute = Path(os.path.abspath(path))
+        root = next(
+            (root for root in self._ignore_roots if absolute.is_relative_to(root)),
+            absolute.anchor,
+        )
+        # Never match "**/tests/**" against directories above the root.
+        relative = absolute.relative_to(root).as_posix()
         for pattern in self.ignore_globs:
             pattern = pattern.replace("\\", "/")
-            for candidate in candidates:
-                if fnmatch.fnmatch(candidate, pattern):
-                    return True
+            candidates = [relative, f"/{relative}"]
+            if Path(pattern).is_absolute():
+                candidates.append(absolute.as_posix())
+            elif pattern.startswith("../"):
+                candidates = [_relative_path(absolute, self._project_root)]
+            if any(fnmatch.fnmatch(candidate, pattern) for candidate in candidates):
+                return True
         return False
+
+
+def _relative_path(path: Path, start: str) -> str:
+    try:
+        return os.path.relpath(path, start).replace("\\", "/")
+    except ValueError:  # pragma: no cover - Windows different drives
+        return path.as_posix()
