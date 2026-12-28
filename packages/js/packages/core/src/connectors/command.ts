@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import { watch, type FSWatcher } from "chokidar";
 import { ConnectorError } from "../errors.js";
-import { hashBytes } from "../hash.js";
+import { hashBytes, normalizeLocalSdl } from "../hash.js";
 import type { Logger } from "../logger.js";
 import type { SchemaPayload, SchemaUpdateReason } from "./http.js";
 
@@ -216,7 +216,7 @@ export class CommandConnector {
       cwd: this.cwd,
       timeoutMs: this.timeoutMs,
     });
-    return { bytes: result.bytes, hash: result.hash };
+    return normalizeLocalSdl(result.bytes);
   }
 
   async start(): Promise<void> {
@@ -296,10 +296,7 @@ export class CommandConnector {
       if (!this.running) {
         return;
       }
-      await this.options.onSchema(
-        { bytes: result.bytes, hash: result.hash },
-        reason,
-      );
+      await this.options.onSchema(normalizeLocalSdl(result.bytes), reason);
     } catch (error) {
       if (this.running) {
         this.reportError(error);

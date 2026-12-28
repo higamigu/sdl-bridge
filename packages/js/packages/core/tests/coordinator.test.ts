@@ -5,6 +5,7 @@ import {
   BridgeCoordinator,
   DocumentWatcher,
   FileConnector,
+  check,
   hashBytes,
   readLockfile,
   type Logger,
@@ -316,6 +317,55 @@ describe("BridgeCoordinator", () => {
       await server.close();
     }
   }, 30_000);
+
+  describe.each([
+    ["file", { type: "file", path: "up.graphql" }],
+    ["command", { type: "command", cmd: "cat up.graphql" }],
+  ] as const)("%s source with CRLF line endings", (_type, source) => {
+    const sdl = "type Query {\n  hello: String\n}\n";
+    const crlf = sdl.replaceAll("\n", "\r\n");
+    const config = configFor({
+      up: { source, documents: [], outputs: { sdl: { path: "schema.graphql" } } },
+    });
+    const write = (file: string, content: string): Promise<void> =>
+      fs.writeFile(path.join(directory, file), content);
+    const lockfile = async () =>
+      readLockfile(path.join(directory, ".sdl-bridge.lock.json"));
+    const codes = async () =>
+      (await check({ config, configDir: directory })).diagnostics.map(({ code }) => code);
+
+    it("is not drift after a checkout that converts line endings", async () => {
+      await write("up.graphql", sdl);
+      await coordinatorFor(config).sync();
+      const before = await lockfile();
+
+      await write("up.graphql", crlf);
+      await write("schema.graphql", crlf);
+      expect(await codes()).toEqual([]);
+      const [synced] = await coordinatorFor(config).sync();
+      expect(synced?.result?.status).toBe("unchanged");
+      expect(await lockfile()).toEqual(before);
+
+      await write("up.graphql", crlf.replace("hello", "changed"));
+      expect(await codes()).toEqual(["STALE_SOURCE"]);
+    });
+
+    it("records a hash that does not depend on the checkout", async () => {
+      await write("up.graphql", crlf);
+      await coordinatorFor(config).sync();
+      expect((await lockfile()).sources.up?.sdlHash).toBe(hashBytes(sdl));
+      expect(await fs.readFile(path.join(directory, "schema.graphql"), "utf8")).toBe(sdl);
+    });
+
+    it("still accepts a lockfile with the hash of the CRLF bytes", async () => {
+      await write("up.graphql", crlf);
+      await coordinatorFor(config).sync();
+      const lock = await lockfile();
+      lock.sources.up!.sdlHash = hashBytes(crlf);
+      await write(".sdl-bridge.lock.json", JSON.stringify(lock));
+      expect(await codes()).toEqual([]);
+    });
+  });
 
   it("keeps the schema hash when a document changes on a CRLF checkout", async () => {
     const sdl = "type Query {\n  hello: String!\n}\n";

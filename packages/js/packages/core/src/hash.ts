@@ -68,6 +68,21 @@ export function hashArtifactBytes(bytes: HashableBytes | string): string {
 }
 
 /**
+ * SDL from a local file or command, with CRLF converted to LF. Its hash must not
+ * depend on how git or the operating system writes line endings. SDL received
+ * over HTTP is never converted: its hash has to match the one of the server.
+ */
+export function normalizeLocalSdl(bytes: HashableBytes): {
+  bytes: Uint8Array;
+  hash: string;
+} {
+  // latin1 maps every byte to one character, so no other byte changes.
+  const text = toBuffer(bytes).toString("latin1").replaceAll("\r\n", "\n");
+  const normalized = new Uint8Array(Buffer.from(text, "latin1"));
+  return { bytes: normalized, hash: hashBytes(normalized) };
+}
+
+/**
  * Match an on-disk SDL snapshot against the hash of the bytes it was written
  * from. Returns those original bytes, undoing a git CRLF checkout if needed, or
  * null when the content differs. Raw bytes are tried first because an upstream
@@ -80,11 +95,8 @@ export function matchSdlSnapshot(
   if (hashBytes(bytes) === sdlHash) {
     return bytes;
   }
-  const normalized = Buffer.from(
-    toBuffer(bytes).toString("utf8").replaceAll("\r\n", "\n"),
-    "utf8",
-  );
-  return hashBytes(normalized) === sdlHash ? new Uint8Array(normalized) : null;
+  const normalized = normalizeLocalSdl(bytes);
+  return normalized.hash === sdlHash ? normalized.bytes : null;
 }
 
 /** Hash generated UTF-8 text with CRLF normalized to LF. */

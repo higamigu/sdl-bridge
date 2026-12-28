@@ -40,6 +40,23 @@ describe("CommandConnector", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  it("emits the same schema for LF and CRLF output", async () => {
+    await fs.writeFile(path.join(directory, "up.graphql"), "type Query {\r\n  a: String\r\n}\r\n");
+    const sdl = "type Query {\n  a: String\n}\n";
+    const updates: string[] = [];
+    const connector = new CommandConnector({
+      cmd: "cat up.graphql",
+      cwd: directory,
+      onSchema: (payload) => {
+        updates.push(Buffer.from(payload.bytes).toString("utf8"), payload.hash);
+      },
+    });
+    await connector.start();
+    await connector.stop();
+    expect(updates).toEqual([sdl, hashBytes(sdl)]);
+    expect((await connector.runOnce()).hash).toBe(hashBytes(sdl));
+  });
+
   it("rejects non-zero exits with stderr context", async () => {
     const script = path.join(directory, "fail.mjs");
     await fs.writeFile(script, 'console.error("boom"); process.exit(3);\n');

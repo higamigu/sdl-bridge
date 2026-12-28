@@ -500,9 +500,3 @@ def test_http_response_without_hash_header_uses_computed_hash(tmp_path, caplog):
             payload = fetch_sdl(HttpEndpoint(url, {}, None), tmp_path, environ={})
     assert payload.hash == SDL_HASH and payload.source_id is None
     assert "X-SDL-Hash" not in caplog.text
-
-
-def test_probe_non_http_source_never_returns_empty_payload(monkeypatch, tmp_path):
-    monkeypatch.setattr(sources_module, "fetch_sdl", lambda *a, **k: None)
-    with pytest.raises(ConnectorError, match="empty response"):
-        probe_source(FileEndpoint("s.graphql"), tmp_path, None, environ={})

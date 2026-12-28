@@ -29,6 +29,17 @@ describe("FileConnector", () => {
     expect(payload.hash).toBe(hashBytes(bytes));
   });
 
+  it("emits the same schema for LF and CRLF checkouts", async () => {
+    const sdl = "type Query {\n  hello: String\n}\n";
+    await fs.writeFile(sdlPath, sdl.replaceAll("\n", "\r\n"));
+    const payload = await new FileConnector({
+      path: sdlPath,
+      onSchema: () => undefined,
+    }).readOnce();
+    expect(Buffer.from(payload.bytes).toString("utf8")).toBe(sdl);
+    expect(payload.hash).toBe(hashBytes(sdl));
+  });
+
   it("emits the initial schema and watches for debounced changes", async () => {
     await fs.writeFile(sdlPath, "type Query { a: String }\n");
     const updates: string[] = [];

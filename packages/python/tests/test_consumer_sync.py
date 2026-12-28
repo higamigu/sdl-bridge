@@ -6,6 +6,7 @@ import sys
 import pytest
 
 from sdl_bridge.consumer.config import load_consumer_config
+from sdl_bridge.consumer.guard import run_check
 from sdl_bridge.consumer.lockfile import hash_artifact, hash_bytes, read_lockfile
 from sdl_bridge.consumer.sync import render_artifacts, sync_sources
 from sdl_bridge.errors import ConfigError
@@ -303,6 +304,69 @@ def test_crlf_checkout_is_unchanged(consumer_project, fake_upstream):
     assert config.lockfile.read_bytes() == lock_before
     # The 304 is trusted: no second, unconditional download.
     assert len(fake_upstream.requests) == 1
+
+
+@pytest.fixture(params=["file", "command"])
+def local_source(request, consumer_project):
+    """A source that reads ``up.graphql`` from the repository."""
+    source = {
+        "file": 'type = "file", path = "up.graphql"',
+        "command": 'type = "command", cmd = "cat up.graphql"',
+    }[request.param]
+    consumer_project.write_pyproject(
+        f"""
+        [tool.sdl_bridge.sources.up]
+        source = {{ {source} }}
+        documents = ["app/**/*.py"]
+        outputs = {{ sdl = {{ path = "schema/up.graphql" }} }}
+        """
+    )
+    return consumer_project.root / "up.graphql"
+
+
+CRLF_SDL = SDL.replace(b"\n", b"\r\n")
+
+
+def check_codes(config) -> list[str]:
+    return [d.code for d in run_check(config, environ={}).diagnostics]
+
+
+def test_crlf_checkout_of_a_local_source_is_not_drift(local_source):
+    config = load_consumer_config()
+    local_source.write_bytes(SDL)
+    sync_sources(config, environ={})
+    lock_before = config.lockfile.read_bytes()
+
+    local_source.write_bytes(CRLF_SDL)
+    (config.config_dir / "schema/up.graphql").write_bytes(CRLF_SDL)
+    assert check_codes(config) == []
+    [outcome] = sync_sources(config, environ={})
+    assert outcome.status == "unchanged"
+    assert config.lockfile.read_bytes() == lock_before
+
+    local_source.write_bytes(CRLF_SDL + b"# changed\r\n")
+    assert check_codes(config) == ["STALE_SOURCE"]
+
+
+def test_hash_of_a_local_source_does_not_depend_on_the_checkout(local_source):
+    config = load_consumer_config()
+    local_source.write_bytes(CRLF_SDL)
+    sync_sources(config, environ={})
+    assert read_lockfile(config.lockfile)["up"].sdl_hash == hash_bytes(SDL)
+    assert (config.config_dir / "schema/up.graphql").read_bytes() == SDL
+
+
+def test_check_accepts_a_lockfile_with_the_hash_of_the_crlf_bytes(local_source):
+    config = load_consumer_config()
+    local_source.write_bytes(CRLF_SDL)
+    sync_sources(config, environ={})
+    lock = config.lockfile.read_text(encoding="utf-8")
+    config.lockfile.write_text(
+        lock.replace(f'"sdlHash": "{hash_bytes(SDL)}"', f'"sdlHash": "{hash_bytes(CRLF_SDL)}"'),
+        encoding="utf-8",
+    )
+    assert read_lockfile(config.lockfile)["up"].sdl_hash == hash_bytes(CRLF_SDL)
+    assert check_codes(config) == []
 
 
 def test_upstream_serving_crlf_is_unchanged_on_second_sync(consumer_project, fake_upstream):
