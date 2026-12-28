@@ -332,7 +332,7 @@ def _source(name: str, value: Any) -> SourceConfig:
             if "ci_source" in table
             else None
         ),
-        documents=_string_list(table["documents"], f"{location}.documents", allow_empty=False),
+        documents=_string_list(table["documents"], f"{location}.documents", allow_empty=True),
         sdl=sdl,
         codegen=codegen,
         custom=custom,

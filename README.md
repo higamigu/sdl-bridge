@@ -122,7 +122,7 @@ A Python service that calls another service's GraphQL API can validate its opera
 [tool.sdl_bridge.sources.upstream]
 source = { type = "http", url = "http://upstream:4099", headers = { Authorization = "Bearer ${UPSTREAM_TOKEN}" } }
 ci_source = { type = "http", url = "https://artifacts.example.com/upstream/schema.graphql" }  # optional, used with --ci
-documents = ["app/**/*.py", "app/**/*.graphql"]
+documents = ["app/**/*.py", "app/**/*.graphql"]          # [] when there is nothing to validate
 stale_policy = "strict"                                  # optional per-source override
 
 [tool.sdl_bridge.sources.upstream.outputs]
