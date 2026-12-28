@@ -341,7 +341,7 @@ outside the project, they refer to that directory.
 
 ### 4.4 Subprocess Worker IPC Contract (`sdl_bridge.worker`)
 
-1. Supervisor spawns `sys.executable -m sdl_bridge.worker --target <target> --adapter <adapter> [--no-sort] [--pythonpath <path>] [--env-file <path>]` with `timeout=worker_timeout_s`.
+1. Supervisor starts the worker in a new `sys.executable` process with `--target <target> --adapter <adapter> [--no-sort] [--pythonpath <path>] [--env-file <path>]` with `timeout=worker_timeout_s`. The worker imports its own dependencies before it adds the current directory and `--pythonpath` to `sys.path`, so user packages with the same name (such as `graphql/`) cannot replace them.
 2. Before importing user code, `worker.py`:
    - Preserves the original `sys.stdout` stream handle as `_protocol_out`.
    - Redirects `sys.stdout = sys.stderr` so arbitrary `print()` calls or app logger output during schema import never corrupt JSON IPC.
