@@ -91,8 +91,9 @@ separate `sdl-bridge-consumer` distribution; that packaging was not adopted.
   rename is detected. `command` sources run once at start and again when a
   `watch_paths` entry changes; entries resolve against the command's `cwd`.
 - Sources with `codegen` or `custom` outputs also watch their `documents` and
-  regenerate from the local snapshot when one changes. A document that fails
-  validation is logged and watching continues.
+  regenerate from the local snapshot when one changes. For `custom` this covers
+  every file that matches `documents`, not only GraphQL and Python files. A
+  document that fails validation is logged and watching continues.
 - **Deliberate JS divergences:** documents are watched for `custom` outputs too,
   not only `codegen`, because the Python `inputsHash` covers documents for both: the extracted
   operations for `codegen`, and whole files for `custom`.

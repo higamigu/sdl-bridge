@@ -9,6 +9,7 @@ distinct sources run concurrently and fail in isolation. Behavior mirrors the JS
 from __future__ import annotations
 
 import codecs
+import fnmatch
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ import random as _random
 import re
 import socket
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +34,7 @@ from .config import (
     SourceConfig,
     resolve_headers,
 )
-from .documents import expand_braces
+from .documents import EXCLUDED_SEGMENTS, expand_braces
 from .lockfile import LockEntry, hash_bytes, match_sdl_snapshot, read_lockfile
 from .sources import (
     DEFAULT_FETCH_TIMEOUT_S,
@@ -400,6 +401,9 @@ class PathWatcher(_Worker):
     previous one, so after every change-triggered call ``settle`` (default:
     ``on_change``) runs once more on the next idle tick. It must be cheap and
     idempotent when nothing changed.
+
+    Changes in directories named in ``ignore_dirs`` are dropped. Only directories
+    below a root count, so a root may itself be inside e.g. ``node_modules``.
     """
 
     def __init__(
@@ -414,6 +418,7 @@ class PathWatcher(_Worker):
         initial: Callable[[], None] | None = None,
         settle: Callable[[], None] | None = None,
         recursive: bool = True,
+        ignore_dirs: Collection[str] = watchfiles.DefaultFilter.ignore_dirs,
         debounce_ms: int = DEFAULT_DEBOUNCE_MS,
     ) -> None:
         super().__init__(label, stop)
@@ -425,11 +430,21 @@ class PathWatcher(_Worker):
         self._settle = settle or on_change
         self._recursive = recursive
         self._debounce_ms = debounce_ms
-        self._default_filter = watchfiles.DefaultFilter()
+        self._ignore_dirs = frozenset(ignore_dirs)
+        # Still drops editor swap and backup files.
+        self._name_filter = watchfiles.DefaultFilter(ignore_dirs=())
         self.ready = threading.Event()
 
     def _filter(self, change: watchfiles.Change, path: str) -> bool:
-        return self._default_filter(change, path) and self._accept(_real(path))
+        return (
+            self._name_filter(change, path)
+            and any(
+                self._ignore_dirs.isdisjoint(Path(path).relative_to(root).parts)
+                for root in self.roots
+                if Path(path).is_relative_to(root)
+            )
+            and self._accept(_real(path))
+        )
 
     def _call(self, callback: Callable[[], None]) -> None:
         try:
@@ -504,6 +519,7 @@ def watchers_for_paths(
                 initial=initial,
                 settle=settle,
                 recursive=False,
+                ignore_dirs=(),
                 debounce_ms=debounce_ms,
             )
         )
@@ -528,16 +544,38 @@ def watchers_for_paths(
     return watchers
 
 
-def document_roots(config_dir: Path, patterns: Sequence[str]) -> list[Path]:
-    """Deepest literal directory of each glob pattern, with nested roots dropped."""
-    roots: set[Path] = set()
+def _split_patterns(config_dir: Path, patterns: Sequence[str]) -> list[tuple[Path, list[str]]]:
+    """Each glob pattern as its deepest literal directory and the segments below it."""
+    split: list[tuple[Path, list[str]]] = []
     for pattern in patterns:
         for expanded in expand_braces(pattern):
             normalized = expanded.replace("\\", "/")
             match = _GLOB_MAGIC.search(normalized)
             literal = normalized[: match.start()] if match else normalized
-            head = literal.rsplit("/", 1)[0] if "/" in literal else "."
-            roots.add(_real(config_dir / (head or "/")))
+            cut = literal.rfind("/") + 1
+            head = normalized[:cut] or "."
+            segments = [part for part in normalized[cut:].split("/") if part not in ("", ".")]
+            split.append((_real(config_dir / head), segments))
+    return split
+
+
+def _matches(parts: Sequence[str], segments: Sequence[str]) -> bool:
+    """Match path parts like ``glob.glob(recursive=True)``, without reading the disk."""
+    if not segments:
+        return not parts
+    head, rest = segments[0], segments[1:]
+    if head == "**" and _matches(parts, rest):
+        return True
+    if not parts or (parts[0].startswith(".") and not head.startswith(".")):
+        return False
+    if head == "**":
+        return _matches(parts[1:], segments)
+    return fnmatch.fnmatch(parts[0], head) and _matches(parts[1:], rest)
+
+
+def document_roots(config_dir: Path, patterns: Sequence[str]) -> list[Path]:
+    """Deepest literal directory of each glob pattern, with nested roots dropped."""
+    roots = {root for root, _ in _split_patterns(config_dir, patterns)}
     return [
         root
         for root in sorted(roots)
@@ -669,9 +707,19 @@ class ConsumerWatch:
         ignored = {_real(path) for path in generated_paths(self.config)}
         ignored.add(_real(self.config.lockfile))
         snapshot = source.snapshot_path(config_dir)
+        patterns = _split_patterns(config_dir, source.documents)
 
         def accept(path: Path) -> bool:
-            return path.suffix in _DOCUMENT_SUFFIXES and path not in ignored
+            if path in ignored:
+                return False
+            if path.suffix.lower() in _DOCUMENT_SUFFIXES:
+                return True
+            # A custom command may read any kind of file. Match the globs here, as
+            # reacting to files that the command itself writes could loop forever.
+            return source.custom is not None and any(
+                path.is_relative_to(root) and _matches(path.relative_to(root).parts, segments)
+                for root, segments in patterns
+            )
 
         def regenerate() -> None:
             try:
@@ -698,6 +746,7 @@ class ConsumerWatch:
                 stop=self._stop,
                 accept=accept,
                 on_change=regenerate,
+                ignore_dirs=EXCLUDED_SEGMENTS,
                 debounce_ms=self._debounce_ms,
             )
         ]
