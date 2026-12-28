@@ -15,11 +15,13 @@ import {
   validate as validateGraphQL,
   visit,
   visitWithTypeInfo,
+  type ASTNode,
   type DefinitionNode,
   type DocumentNode,
   type FieldNode,
   type FragmentDefinitionNode,
   type GraphQLSchema,
+  type InlineFragmentNode,
   type OperationDefinitionNode,
   type SelectionSetNode,
 } from "graphql";
@@ -770,10 +772,13 @@ function clientDirectiveName(
   return undefined;
 }
 
-interface SkippedClientField {
-  node: FieldNode;
-  directive: string;
-}
+type ClientOnlyNode = FieldNode | InlineFragmentNode | FragmentDefinitionNode;
+
+/** Nodes left out of validation, with what to report about each. */
+type SkippedClientNodes = ReadonlyMap<
+  ClientOnlyNode,
+  { message: string; template: PluckedTemplate }
+>;
 
 function ensureNonEmptySelectionSets(document: DocumentNode): DocumentNode {
   return visit(document, {
@@ -794,51 +799,157 @@ function ensureNonEmptySelectionSets(document: DocumentNode): DocumentNode {
   }) as DocumentNode;
 }
 
-function prepareClientDirectives(
+/**
+ * Find the nodes that only exist on the client: what a client directive covers
+ * and neither the server nor the client schema defines.
+ *
+ * A directive on a fragment covers the fields selected directly in it. A named
+ * fragment is covered when all of its spreads in the source are, since any other
+ * spread sends its fields to the server.
+ */
+function findSkippedClientNodes(
   schema: GraphQLSchema,
-  document: DocumentNode,
+  documents: readonly ParsedDocument[],
   clientDirectives: ReadonlySet<string>,
-): { document: DocumentNode; skipped: SkippedClientField[] } {
+): SkippedClientNodes {
+  const coveredFragments = new Map<string, string>();
+  // Covering a fragment can cover the fragments spread in it, so repeat until
+  // nothing changes.
+  for (;;) {
+    const skipped = new Map<
+      ClientOnlyNode,
+      { message: string; template: PluckedTemplate }
+    >();
+    const spreads = new Map<string, string | undefined>();
+    const recordSpread = (name: string, directive: string | undefined): void => {
+      if (!spreads.has(name) || directive === undefined) {
+        spreads.set(name, directive);
+      }
+    };
+    let template: PluckedTemplate;
+    const skip = (node: ClientOnlyNode, directive: string, subject: string): false => {
+      skipped.set(node, {
+        message:
+          `${subject} @${directive} but is not defined in the server or client ` +
+          "schema; skipping validation of its subtree.",
+        template,
+      });
+      visit(node, {
+        FragmentSpread(spread) {
+          recordSpread(spread.name.value, directive);
+        },
+      });
+      return false;
+    };
+    const isUndefinedType = (name: string | undefined): name is string =>
+      name !== undefined && schema.getType(name) === undefined;
+
+    const typeInfo = new TypeInfo(schema);
+    // The directive that covers the selections of each enclosing node.
+    const covering: Array<string | undefined> = [];
+    const leave = (): void => {
+      covering.pop();
+    };
+    const visitor = visitWithTypeInfo(typeInfo, {
+      FragmentDefinition: {
+        enter(node) {
+          const directive = coveredFragments.get(node.name.value);
+          const typeName = node.typeCondition.name.value;
+          if (directive !== undefined && isUndefinedType(typeName)) {
+            return skip(node, directive, `Type "${typeName}" of a fragment is used with`);
+          }
+          covering.push(directive);
+        },
+        leave,
+      },
+      InlineFragment: {
+        enter(node) {
+          const directive =
+            clientDirectiveName(node, clientDirectives) ?? covering.at(-1);
+          const typeName = node.typeCondition?.name.value;
+          if (directive !== undefined && isUndefinedType(typeName)) {
+            return skip(node, directive, `Type "${typeName}" of a fragment is used with`);
+          }
+          covering.push(directive);
+        },
+        leave,
+      },
+      Field: {
+        enter(node) {
+          const own = clientDirectiveName(node, clientDirectives);
+          const directive = own ?? covering.at(-1);
+          if (directive !== undefined && typeInfo.getFieldDef() === undefined) {
+            const relation =
+              own === undefined ? "is in a fragment used with" : "is annotated with";
+            return skip(node, directive, `Field "${node.name.value}" ${relation}`);
+          }
+          covering.push(undefined);
+        },
+        leave,
+      },
+      FragmentSpread(node) {
+        recordSpread(
+          node.name.value,
+          clientDirectiveName(node, clientDirectives) ?? covering.at(-1),
+        );
+      },
+    });
+    for (const document of documents) {
+      template = document.template;
+      for (const definition of document.definitions) {
+        visit(definition, visitor);
+      }
+    }
+
+    const previousSize = coveredFragments.size;
+    for (const [name, directive] of spreads) {
+      if (directive !== undefined && !coveredFragments.has(name)) {
+        coveredFragments.set(name, directive);
+      }
+    }
+    if (coveredFragments.size === previousSize) {
+      return skipped;
+    }
+  }
+}
+
+/** Remove client directives and client-only nodes before server validation. */
+function withoutClientNodes(
+  document: DocumentNode,
+  skipped: SkippedClientNodes,
+  clientDirectives: ReadonlySet<string>,
+): DocumentNode {
   if (clientDirectives.size === 0) {
-    return { document, skipped: [] };
+    return document;
   }
 
-  const skipped: SkippedClientField[] = [];
-  const typeInfo = new TypeInfo(schema);
-  visit(
-    document,
-    visitWithTypeInfo(typeInfo, {
-      Field(node) {
-        const directive = clientDirectiveName(node, clientDirectives);
-        if (directive !== undefined && typeInfo.getFieldDef() === undefined) {
-          skipped.push({ node, directive });
-        }
-      },
-    }),
-  );
-
-  const skippedNodes = new Set<FieldNode>(
-    skipped.map((entry) => entry.node),
-  );
+  const removedFragments = new Set<string>();
+  for (const node of skipped.keys()) {
+    if (node.kind === Kind.FRAGMENT_DEFINITION) {
+      removedFragments.add(node.name.value);
+    }
+  }
   const clientOnlyVars = new Set<string>();
-  for (const node of skippedNodes) {
+  const remove = (node: ASTNode): null => {
     visit(node, {
       Variable(v) {
         clientOnlyVars.add(v.name.value);
       },
     });
-  }
+    return null;
+  };
+  const removeSkipped = (node: ClientOnlyNode): null | undefined =>
+    skipped.has(node) ? remove(node) : undefined;
 
   let cleaned = visit(document, {
     Directive(node) {
-      if (clientDirectives.has(node.name.value)) {
-        return null;
-      }
+      return clientDirectives.has(node.name.value) ? remove(node) : undefined;
     },
-    Field(node) {
-      if (skippedNodes.has(node)) {
-        return null;
-      }
+    Field: removeSkipped,
+    InlineFragment: removeSkipped,
+    FragmentDefinition: removeSkipped,
+    FragmentSpread(node) {
+      return removedFragments.has(node.name.value) ? remove(node) : undefined;
     },
   }) as DocumentNode;
 
@@ -862,7 +973,7 @@ function prepareClientDirectives(
     }) as DocumentNode;
   }
 
-  return { document: ensureNonEmptySelectionSets(cleaned), skipped };
+  return ensureNonEmptySelectionSets(cleaned);
 }
 
 function templateForNode(
@@ -934,36 +1045,36 @@ function validationDiagnostics(
   );
 
   const diagnostics: Diagnostic[] = [];
+  const skipped = findSkippedClientNodes(
+    schema,
+    documents,
+    policy.clientDirectives,
+  );
+  for (const [node, { message, template }] of skipped) {
+    const location = locationForNode(template, node);
+    diagnostics.push({
+      code: "CLIENT_DIRECTIVE_FIELD",
+      severity: policySeverity("warn", policy.failOnWarnings),
+      message,
+      source: sourceName,
+      file: template.displayFile,
+      ...(location === undefined
+        ? {}
+        : { line: location.line, column: location.column }),
+    });
+  }
   for (const document of documents) {
     const combined = documentWithTransitiveFragments(
       document.definitions,
       fragments,
     );
-    const prepared = prepareClientDirectives(
-      schema,
+    const prepared = withoutClientNodes(
       combined,
+      skipped,
       policy.clientDirectives,
     );
 
-    for (const skipped of prepared.skipped) {
-      const template = templateForNode(bySource, skipped.node, document.template);
-      const location = locationForNode(template, skipped.node);
-      diagnostics.push({
-        code: "CLIENT_DIRECTIVE_FIELD",
-        severity: policySeverity("warn", policy.failOnWarnings),
-        message:
-          `Field "${skipped.node.name.value}" is annotated with @${skipped.directive} ` +
-          `but is not defined in the server or client schema; ` +
-          `skipping validation of its subtree.`,
-        source: sourceName,
-        file: template.displayFile,
-        ...(location === undefined
-          ? {}
-          : { line: location.line, column: location.column }),
-      });
-    }
-
-    const operations = prepared.document.definitions.filter(
+    const operations = prepared.definitions.filter(
       (definition): definition is OperationDefinitionNode =>
         definition.kind === Kind.OPERATION_DEFINITION,
     );
@@ -993,7 +1104,7 @@ function validationDiagnostics(
         policy.loneAnonymousOperation,
         policy.failOnWarnings,
       );
-      for (const error of validateGraphQL(schema, prepared.document, [
+      for (const error of validateGraphQL(schema, prepared, [
         LoneAnonymousOperationRule,
       ])) {
         diagnostics.push(
@@ -1008,7 +1119,7 @@ function validationDiagnostics(
       }
     }
 
-    for (const error of validateGraphQL(schema, prepared.document, rules)) {
+    for (const error of validateGraphQL(schema, prepared, rules)) {
       diagnostics.push(
         ...validationErrorDiagnostics(
           sourceName,
