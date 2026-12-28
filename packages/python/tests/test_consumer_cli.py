@@ -275,6 +275,12 @@ def test_check_offline_with_stale_policy_off_is_accepted(consumer_project):
     assert result.exit_code == 0
 
 
+@pytest.mark.parametrize("command", ["sync", "check"])
+def test_ci_help_says_that_it_selects_ci_source(command):
+    result = invoke(command, "--help")
+    assert "Use ci_source when configured." in result.output
+
+
 def test_bare_consumer_prints_help_and_exits_1_like_js():
     # commander: no subcommand -> help on stderr, exit code 1 (on every click version)
     result = make_runner().invoke(cli, ["consumer"])

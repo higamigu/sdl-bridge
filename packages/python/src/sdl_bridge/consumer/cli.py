@@ -121,7 +121,7 @@ def consumer(ctx: click.Context) -> None:
 
 @consumer.command()
 @_source_option
-@click.option("--ci", is_flag=True, help="Fail instead of prompting or rewriting.")
+@click.option("--ci", is_flag=True, help="Use ci_source when configured.")
 @click.option("--force", is_flag=True, help="Refetch even when the lockfile matches.")
 @_guarded
 def sync(sources: tuple[str, ...], ci: bool, force: bool) -> None:
@@ -209,7 +209,7 @@ def validate(sources: tuple[str, ...], fmt: str) -> None:
 
 @consumer.command()
 @_source_option
-@click.option("--ci", is_flag=True, help="CI mode for stale checks.")
+@click.option("--ci", is_flag=True, help="Use ci_source when configured.")
 @click.option("--stale-policy", type=_POLICIES, default=None)
 @click.option("--offline", is_flag=True, help="Same as --stale-policy off.")
 @click.option("--no-tamper-check", is_flag=True, help="Skip artifact hash checks.")
