@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import { watch, type FSWatcher } from "chokidar";
 import { ConnectorError } from "../errors.js";
@@ -26,17 +26,82 @@ export interface CommandRunResult {
   exitCode: number;
 }
 
-/** Run a command once and capture stdout as raw UTF-8 SDL bytes. */
+const isPosix = process.platform !== "win32";
+const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+/** Process groups of running commands (POSIX only). */
+const activeGroups = new Set<number>();
+
+function killTree(child: ChildProcess): void {
+  if (!isPosix || child.pid === undefined) {
+    child.kill("SIGKILL");
+    return;
+  }
+  signalGroup(child.pid, "SIGKILL");
+}
+
+function signalGroup(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // The group already exited.
+  }
+}
+
+/**
+ * Commands run in their own process group, so Ctrl+C in the terminal no longer
+ * reaches them. Pass the signal on, and keep Node's default of exiting when
+ * nothing else handles it.
+ */
+function forwardSignal(signal: NodeJS.Signals): void {
+  for (const pid of activeGroups) {
+    signalGroup(pid, signal);
+  }
+  if (process.listenerCount(signal) === 1) {
+    process.off(signal, forwardSignal);
+    process.kill(process.pid, signal);
+  }
+}
+
+function trackGroup(pid: number): () => void {
+  if (activeGroups.size === 0) {
+    for (const signal of FORWARDED_SIGNALS) {
+      // First in line, so `once` handlers of the host are still counted.
+      process.prependListener(signal, forwardSignal);
+    }
+  }
+  activeGroups.add(pid);
+  return () => {
+    if (activeGroups.delete(pid) && activeGroups.size === 0) {
+      for (const signal of FORWARDED_SIGNALS) {
+        process.off(signal, forwardSignal);
+      }
+    }
+  };
+}
+
+/**
+ * Run a command once and capture stdout as raw UTF-8 SDL bytes. A timeout or
+ * abort kills the command together with its child processes.
+ */
 export function runCommand(options: CommandRunOptions): Promise<CommandRunResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+  const { signal: abortSignal } = options;
   return new Promise<CommandRunResult>((resolve, reject) => {
+    const abortedError = (): ConnectorError =>
+      new ConnectorError(`Command aborted: ${options.cmd}`);
+    if (abortSignal?.aborted) {
+      reject(abortedError());
+      return;
+    }
     const child = spawn(options.cmd, {
       cwd: options.cwd,
       env: { ...process.env, ...options.env },
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      detached: isPosix,
     });
+    const untrackGroup =
+      isPosix && child.pid !== undefined ? trackGroup(child.pid) : undefined;
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -49,6 +114,8 @@ export function runCommand(options: CommandRunOptions): Promise<CommandRunResult
       }
       settled = true;
       clearTimeout(timer);
+      untrackGroup?.();
+      abortSignal?.removeEventListener("abort", onAbort);
       if (error !== null) {
         reject(error);
         return;
@@ -65,8 +132,13 @@ export function runCommand(options: CommandRunOptions): Promise<CommandRunResult
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      killTree(child);
     }, timeoutMs);
+    const onAbort = (): void => {
+      killTree(child);
+      finish(abortedError());
+    };
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
 
     child.stdout?.on("data", (chunk: Buffer | string) => {
       stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));

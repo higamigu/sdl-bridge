@@ -935,4 +935,48 @@ export const query = gql\`
     expect(generated).toContain("ProductQueryQuery");
     expect(generated).toContain("ProductCardFieldsFragment");
   }, 60_000);
+
+  it.skipIf(process.platform === "win32")(
+    "interrupting a one-shot sync also stops the command it is running",
+    async () => {
+      const root = await createTempDirectory();
+      ctx.trackDirectory(root);
+      await writeFile(
+        root,
+        "sleeper.mjs",
+        'import { writeFileSync } from "node:fs";\n' +
+          'writeFileSync("pid", String(process.pid));\n' +
+          "setTimeout(() => undefined, 20_000);\n",
+      );
+      await writeFile(
+        root,
+        "sdl-bridge.config.json",
+        JSON.stringify({
+          sources: {
+            core: {
+              source: { type: "command", cmd: "node sleeper.mjs; echo done" },
+              documents: [],
+              outputs: { sdl: { path: "schema.graphql" } },
+            },
+          },
+        }),
+      );
+      const cli = ctx.track(spawnJavaScriptCli(["sync"], { cwd: root }));
+      const pidFile = path.join(root, "pid");
+      await waitFor(async () => (await exists(pidFile)) && (await fs.stat(pidFile)).size > 0);
+      const pid = Number(await fs.readFile(pidFile, "utf8"));
+
+      cli.child.kill("SIGINT");
+
+      expect((await cli.exited).signal).toBe("SIGINT");
+      await waitFor(() => {
+        try {
+          process.kill(pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+    },
+  );
 });
