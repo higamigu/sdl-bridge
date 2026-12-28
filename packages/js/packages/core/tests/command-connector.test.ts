@@ -9,6 +9,15 @@ import {
 } from "@sdl-bridge/core";
 import { createTempDir, removeTempDir, waitFor } from "../../../test-utils/helpers.js";
 
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 describe("CommandConnector", () => {
   let directory: string;
 
@@ -45,6 +54,60 @@ describe("CommandConnector", () => {
     await expect(
       runCommand({ cmd: "node slow.mjs", cwd: directory, timeoutMs: 100 }),
     ).rejects.toBeInstanceOf(ConnectorError);
+  });
+
+  /** A shell command whose child process outlives a kill of the shell alone. */
+  async function writeSleeper(): Promise<{ cmd: string; childPid: () => Promise<number> }> {
+    await fs.writeFile(
+      path.join(directory, "sleeper.mjs"),
+      'import { writeFileSync } from "node:fs";\n' +
+        'writeFileSync("pid", String(process.pid));\n' +
+        "setTimeout(() => undefined, 15_000);\n",
+    );
+    const readPid = async (): Promise<number> =>
+      Number(await fs.readFile(path.join(directory, "pid"), "utf8").catch(() => "0"));
+    return {
+      cmd: "node sleeper.mjs; echo done",
+      childPid: async () => {
+        await waitFor(async () => (await readPid()) > 0);
+        return readPid();
+      },
+    };
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "kills the whole process tree on timeout",
+    async () => {
+      const { cmd, childPid } = await writeSleeper();
+      await expect(runCommand({ cmd, cwd: directory, timeoutMs: 1_000 })).rejects.toThrow(
+        /timed out after 1000ms/,
+      );
+      const pid = await childPid();
+      await waitFor(() => !isAlive(pid), { message: "child survived the timeout" });
+    },
+    8_000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "kills the whole process tree on abort",
+    async () => {
+      const { cmd, childPid } = await writeSleeper();
+      const controller = new AbortController();
+      const run = runCommand({ cmd, cwd: directory, signal: controller.signal });
+      const rejected = expect(run).rejects.toBeInstanceOf(ConnectorError);
+      const pid = await childPid();
+      controller.abort();
+      await rejected;
+      await waitFor(() => !isAlive(pid), { message: "child survived the abort" });
+    },
+    8_000,
+  );
+
+  it("does not start a command whose signal is already aborted", async () => {
+    await expect(
+      runCommand({ cmd: "echo ran > ran.txt", cwd: directory, signal: AbortSignal.abort() }),
+    ).rejects.toBeInstanceOf(ConnectorError);
+    await expect(fs.access(path.join(directory, "ran.txt"))).rejects.toThrow();
   });
 
   it("runs initially and re-runs when watchPaths change", async () => {

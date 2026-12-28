@@ -611,6 +611,7 @@ Each source in `config.sources` runs as an isolated worker managed by a central 
    - Watches `path` via `chokidar` (`awaitWriteFinish` / `200ms` debounce). Reads raw UTF-8 bytes and computes SHA-256 directly.
 3. **Command Connector (`type: "command"`):**
    - Runs `cmd` in `cwd`, captures stdout as raw UTF-8 bytes, and hashes them. During `watch`, re-runs when `watchPaths` change (if configured).
+   - On POSIX the command (and any `outputs.custom` hook) runs in its own process group, which is killed as a whole on timeout or abort. `SIGINT`, `SIGTERM` and `SIGHUP` are forwarded to it.
 4. **Concurrency & Coalescing Queue:**
    - Distinct sources execute concurrently; an outage or slow codegen in source A never blocks source B.
    - Within a single source, artifact generation is strictly serialized. If multiple `schema_updated` events arrive mid-run, intermediate updates coalesce into a single trailing run after the current job completes.
